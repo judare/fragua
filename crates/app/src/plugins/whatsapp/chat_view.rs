@@ -1856,7 +1856,7 @@ impl ChatView {
             .text_color(theme::rgb(if overlay_time { 0xffffff } else { theme::TEXT_MUTED }))
             .when(m.edited, |d| d.child("Editado"))
             .child(wa_ui::clock(m.ts))
-            .when(mine, |d| d.children(wa_ui::ticks(m.status)));
+            .when(mine, |d| d.children(wa_ui::ticks(wa_ui::shown_status(m.status, self.is_group))));
         let quoted = m.quoted.as_ref().map(|q| {
             div()
                 .flex()

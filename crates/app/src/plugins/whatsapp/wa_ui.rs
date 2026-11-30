@@ -82,6 +82,17 @@ pub fn duration(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// Status to show for one of our messages. With read receipts off in the account's privacy
+/// settings, WhatsApp hides "read" in 1:1 chats (it's reciprocal), so it shows as delivered.
+/// Groups always show reads; voice notes keep "played", which that setting doesn't disable.
+pub fn shown_status(status: MsgStatus, is_group: bool) -> MsgStatus {
+    if status == MsgStatus::Read && !is_group && whatsapp::WhatsApp::global().read_receipts_disabled() {
+        MsgStatus::Delivered
+    } else {
+        status
+    }
+}
+
 /// Delivery ticks for our own messages.
 pub fn ticks(status: MsgStatus) -> Option<impl IntoElement> {
     let (path, color) = match status {

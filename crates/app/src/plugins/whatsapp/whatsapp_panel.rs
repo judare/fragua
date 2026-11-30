@@ -863,7 +863,7 @@ impl WhatsAppPanel {
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .when(c.last_from_me && typing.is_none(), |d| d.children(wa_ui::ticks(c.last_status)))
+                            .when(c.last_from_me && typing.is_none(), |d| d.children(wa_ui::ticks(wa_ui::shown_status(c.last_status, c.is_group))))
                             .child(match typing {
                                 Some(t) => div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(theme::rgb(wa_ui::GREEN)).child(t),
                                 None => div()

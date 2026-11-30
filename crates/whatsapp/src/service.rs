@@ -378,6 +378,13 @@ impl WhatsApp {
         None
     }
 
+    /// The account's "read receipts" privacy setting is off (set on the phone; the library
+    /// refreshes it on every connect). Like the phone app, we then neither send read receipts
+    /// in 1:1 chats nor show other people's.
+    pub fn read_receipts_disabled(&self) -> bool {
+        self.shared.client().is_some_and(|c| c.persistence_manager().get_device_snapshot().read_receipts_disabled)
+    }
+
     pub fn mark_read(&self, chat: &str) {
         let shared = self.shared.clone();
         let chat = chat.to_string();
