@@ -15,7 +15,7 @@ use crate::theme;
 
 actions!(
     text_area,
-    [Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, SelectAll, Home, End, Paste, Cut, Copy, Newline, ForceNewline, Submit, Cancel, DeleteWordLeft, WordLeft, WordRight]
+    [Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, SelectAll, Home, End, Paste, Cut, Copy, Newline, ForceNewline, Submit, Cancel, DeleteWordLeft, DeleteWordRight, WordLeft, WordRight, SelectWordLeft, SelectWordRight, SelectHome, SelectEnd]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -33,13 +33,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-down", SelectDown, c),
         KeyBinding::new("alt-left", WordLeft, c),
         KeyBinding::new("alt-right", WordRight, c),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, c),
+        KeyBinding::new("alt-shift-right", SelectWordRight, c),
         KeyBinding::new("alt-backspace", DeleteWordLeft, c),
+        KeyBinding::new("alt-delete", DeleteWordRight, c),
         KeyBinding::new("cmd-a", SelectAll, c),
         KeyBinding::new("cmd-v", Paste, c),
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
         KeyBinding::new("cmd-left", Home, c),
         KeyBinding::new("cmd-right", End, c),
+        KeyBinding::new("cmd-shift-left", SelectHome, c),
+        KeyBinding::new("cmd-shift-right", SelectEnd, c),
         KeyBinding::new("enter", Newline, c),
         KeyBinding::new("shift-enter", ForceNewline, c),
         KeyBinding::new("alt-enter", ForceNewline, c),
@@ -138,33 +143,19 @@ impl TextArea {
     }
 
     fn word_start(&self, from: usize) -> usize {
-        let b = self.content.as_bytes();
-        let mut i = from;
-        while i > 0 && !b[i - 1].is_ascii_alphanumeric() {
-            i -= 1;
-        }
-        while i > 0 && b[i - 1].is_ascii_alphanumeric() {
-            i -= 1;
-        }
-        while !self.content.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
+        word_start(&self.content, from)
     }
 
     fn word_end(&self, from: usize) -> usize {
-        let b = self.content.as_bytes();
-        let mut i = from;
-        while i < b.len() && !b[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        while i < b.len() && b[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        while i < b.len() && !self.content.is_char_boundary(i) {
-            i += 1;
-        }
-        i
+        word_end(&self.content, from)
+    }
+
+    fn line_start(&self) -> usize {
+        self.content[..self.head].rfind('\n').map(|i| i + 1).unwrap_or(0)
+    }
+
+    fn line_end(&self) -> usize {
+        self.content[self.head..].find('\n').map(|i| self.head + i).unwrap_or(self.content.len())
     }
 
     fn move_to(&mut self, pos: usize, extend: bool, cx: &mut Context<Self>) {
@@ -324,6 +315,11 @@ impl Render for TextArea {
                 let r = if r.is_empty() { this.word_start(r.start)..r.start } else { r };
                 this.replace(r, "", cx);
             }))
+            .on_action(cx.listener(|this, _: &DeleteWordRight, _, cx| {
+                let r = this.sel();
+                let r = if r.is_empty() { r.start..this.word_end(r.start) } else { r };
+                this.replace(r, "", cx);
+            }))
             .on_action(cx.listener(|this, _: &Left, _, cx| {
                 let r = this.sel();
                 let p = if r.is_empty() { this.prev_boundary(this.head) } else { r.start };
@@ -338,18 +334,16 @@ impl Render for TextArea {
             .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.move_to(this.next_boundary(this.head), true, cx)))
             .on_action(cx.listener(|this, _: &WordLeft, _, cx| this.move_to(this.word_start(this.head), false, cx)))
             .on_action(cx.listener(|this, _: &WordRight, _, cx| this.move_to(this.word_end(this.head), false, cx)))
+            .on_action(cx.listener(|this, _: &SelectWordLeft, _, cx| this.move_to(this.word_start(this.head), true, cx)))
+            .on_action(cx.listener(|this, _: &SelectWordRight, _, cx| this.move_to(this.word_end(this.head), true, cx)))
             .on_action(cx.listener(|this, _: &Up, _, cx| this.vertical(false, false, cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.vertical(true, false, cx)))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.vertical(false, true, cx)))
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.vertical(true, true, cx)))
-            .on_action(cx.listener(|this, _: &Home, _, cx| {
-                let start = this.content[..this.head].rfind('\n').map(|i| i + 1).unwrap_or(0);
-                this.move_to(start, false, cx)
-            }))
-            .on_action(cx.listener(|this, _: &End, _, cx| {
-                let end = this.content[this.head..].find('\n').map(|i| this.head + i).unwrap_or(this.content.len());
-                this.move_to(end, false, cx)
-            }))
+            .on_action(cx.listener(|this, _: &Home, _, cx| this.move_to(this.line_start(), false, cx)))
+            .on_action(cx.listener(|this, _: &End, _, cx| this.move_to(this.line_end(), false, cx)))
+            .on_action(cx.listener(|this, _: &SelectHome, _, cx| this.move_to(this.line_start(), true, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnd, _, cx| this.move_to(this.line_end(), true, cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 this.anchor = 0;
                 this.head = this.content.len();
@@ -569,5 +563,67 @@ impl Element for AreaElement {
                 }
             }
         });
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Start of the word before `from` (skips separators first), Unicode-aware: «canción» is one word.
+fn word_start(s: &str, from: usize) -> usize {
+    let mut it = s[..from].char_indices().rev().peekable();
+    let mut i = from;
+    while let Some(&(j, c)) = it.peek() {
+        if is_word(c) {
+            break;
+        }
+        i = j;
+        it.next();
+    }
+    while let Some(&(j, c)) = it.peek() {
+        if !is_word(c) {
+            break;
+        }
+        i = j;
+        it.next();
+    }
+    i
+}
+
+/// End of the word after `from` (skips separators first), Unicode-aware.
+fn word_end(s: &str, from: usize) -> usize {
+    let mut it = s[from..].char_indices().map(|(j, c)| (from + j, c)).peekable();
+    let mut i = from;
+    while let Some(&(j, c)) = it.peek() {
+        if is_word(c) {
+            break;
+        }
+        i = j + c.len_utf8();
+        it.next();
+    }
+    while let Some(&(j, c)) = it.peek() {
+        if !is_word(c) {
+            break;
+        }
+        i = j + c.len_utf8();
+        it.next();
+    }
+    i
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::{word_end, word_start};
+
+    #[test]
+    fn accented_words_are_whole() {
+        let s = "hola, canción mañana";
+        assert_eq!(word_end(s, 0), 4);
+        assert_eq!(&s[word_end(s, 4)..], " mañana", "skips «, » and lands after canción");
+        assert_eq!(word_start(s, s.len()), s.find("mañana").unwrap());
+        assert_eq!(word_start(s, s.find(" mañana").unwrap()), s.find("canción").unwrap());
+        assert_eq!(word_start(s, 0), 0);
+        assert_eq!(word_end(s, s.len()), s.len());
     }
 }
