@@ -20,6 +20,7 @@ pub enum WebEvent {
     Failed(String),
     Blocked(String),
     Crashed,
+    Login(crate::plugins::passwords::browser::Capture),
     Download { name: String, path: PathBuf, state: DownloadState },
 }
 

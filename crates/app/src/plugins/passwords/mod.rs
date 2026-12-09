@@ -39,7 +39,7 @@ sesión: Brave, Chrome, Safari y apps de escritorio.
   contraseña.
 - **⌘⇧\\** abre el buscador de cuentas desde cualquier app: rellena el campo enfocado, o
   copia la contraseña (se borra del portapapeles en 45 s) si no hay campo.
-- En Brave y Chrome, al iniciar sesión con una cuenta nueva te pregunta si quieres
+- En el Navegador de Fragua, Brave y Chrome, al iniciar sesión con una cuenta nueva te pregunta si quieres
   guardarla (o actualizarla si cambió).
 - Aquí abajo ves, buscas, creas y editas cuentas. Ver, copiar, editar o borrar una
   contraseña pide **Touch ID** cada vez.
@@ -65,7 +65,7 @@ pub fn manifest() -> Manifest {
         vec![
             spec("auto_suggest", "Sugerir al enfocar un campo", "Burbuja con tus cuentas al hacer clic en un campo de usuario o contraseña"),
             spec("global_hotkey", "Atajo global ⌘⇧\\", "Buscador de cuentas desde cualquier app"),
-            spec("offer_save", "Ofrecer guardar al iniciar sesión", "En Brave y Chrome, pregunta si guardar o actualizar la contraseña"),
+            spec("offer_save", "Ofrecer guardar al iniciar sesión", "En el Navegador de Fragua, Brave y Chrome, pregunta si guardar o actualizar la contraseña"),
         ],
     );
     m.default_enabled = false;

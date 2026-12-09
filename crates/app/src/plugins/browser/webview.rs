@@ -53,6 +53,8 @@ pub enum WebEvent {
     Blocked(String),
     /// The page's process died (it's reloaded).
     Crashed,
+    /// A login form was sent (offered to the password manager once the login goes through).
+    Login(crate::plugins::passwords::browser::Capture),
     Download { name: String, path: PathBuf, state: DownloadState },
 }
 
@@ -80,6 +82,33 @@ unsafe impl objc::Encode for NSRect {
 const KVO_KEYS: &[&str] = &["title", "URL", "loading", "estimatedProgress", "canGoBack", "canGoForward"];
 const ICON_HANDLER: &str = "fraguaIcons";
 const SEL_HANDLER: &str = "fraguaSel";
+const LOGIN_HANDLER: &str = "fraguaLogin";
+
+/// Posts the username and password of a login form when it's sent (submit, a click on its
+/// button, Enter). Runs in Fragua's own content world, so the page can't see or fake it.
+/// The username of a two-step login (email first, password on the next page) is kept in
+/// `sessionStorage`.
+const LOGIN_JS: &str = r#"(function(){
+if(window.__fgLogin)return;window.__fgLogin=1;
+var TXT=/^(text|email|tel|)$/,last='',lastAt=0;
+function vis(i){return !!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}
+function grab(root){
+ root=root||document;
+ var pws=[].slice.call(root.querySelectorAll('input[type=password]')).filter(function(i){return i.value&&vis(i);});
+ if(!pws.length)return;
+ var pw=pws[pws.length-1],ins=[].slice.call((pw.form||root).querySelectorAll('input')),at=ins.indexOf(pws[0]),u='';
+ for(var k=at-1;k>=0;k--){var t=(ins[k].getAttribute('type')||'text').toLowerCase();if(TXT.test(t)&&ins[k].value&&vis(ins[k])){u=ins[k].value;break;}}
+ if(!u){try{u=sessionStorage.getItem('__fgUser')||'';}catch(e){}}
+ var key=u+'\n'+pw.value,now=Date.now();
+ if(key===last&&now-lastAt<3000)return;
+ last=key;lastAt=now;
+ try{window.webkit.messageHandlers.fraguaLogin.postMessage(JSON.stringify({u:u,p:pw.value,h:location.host}));}catch(e){}
+}
+document.addEventListener('submit',function(e){grab(e.target);},true);
+document.addEventListener('click',function(e){var b=e.target&&e.target.closest&&e.target.closest('button,input[type=submit],[role=button]');if(b&&!/show|mostrar|ver|eye|toggle/i.test((b.getAttribute('aria-label')||'')+(b.className||'')))grab(b.form||b.closest('form'));},true);
+document.addEventListener('keydown',function(e){var t=e.target;if(e.key==='Enter'&&t&&t.tagName==='INPUT')grab(t.form);},true);
+document.addEventListener('change',function(e){var t=e.target;if(t&&t.tagName==='INPUT'&&TXT.test((t.getAttribute('type')||'text').toLowerCase())&&/user|mail|login|correo|usuario|ident|account|cuenta/i.test((t.name||'')+' '+(t.id||'')+' '+(t.autocomplete||'')+' '+(t.placeholder||''))&&t.value){try{sessionStorage.setItem('__fgUser',t.value);}catch(_){}}},true);
+})();"#;
 /// Reports the selected text (debounced) so Claude Code gets it as context.
 const SEL_JS: &str = r#"(function(){var t=null,last='';document.addEventListener('selectionchange',function(){clearTimeout(t);t=setTimeout(function(){try{var s=String(window.getSelection()||'');if(s.length>20000)s=s.slice(0,20000);if(s!==last){last=s;window.webkit.messageHandlers.fraguaSel.postMessage(s);}}catch(e){}},250);});})();"#;
 /// Fixed id of Fragua's own website data store (cookies, storage), separate from Safari's.
@@ -466,6 +495,16 @@ fn delegate_class() -> &'static Class {
             send(web_id(this), WebEvent::Selection(text.chars().take(20_000).collect()));
             return;
         }
+        if name == LOGIN_HANDLER {
+            if text.len() <= 16 * 1024
+                && let Ok(c) = serde_json::from_str::<crate::plugins::passwords::browser::Capture>(&text)
+                && !c.password.is_empty()
+                && !c.host.is_empty()
+            {
+                send(web_id(this), WebEvent::Login(c));
+            }
+            return;
+        }
         if text.len() > 64 * 1024 {
             return;
         }
@@ -621,6 +660,12 @@ impl WebView {
             let world: Id = msg_send![class!(WKContentWorld), defaultClientWorld];
             let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(ICON_HANDLER)];
             let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(SEL_HANDLER)];
+            let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(LOGIN_HANDLER)];
+            // Login forms can live in frames too (embedded sign-in).
+            let script: Id = msg_send![class!(WKUserScript), alloc];
+            let script: Id = msg_send![script, initWithSource: ns_string(LOGIN_JS) injectionTime: 1isize forMainFrameOnly: NO inContentWorld: world];
+            let _: () = msg_send![ucc, addUserScript: script];
+            let _: () = msg_send![script, release];
             let script: Id = msg_send![class!(WKUserScript), alloc];
             let script: Id = msg_send![script, initWithSource: ns_string(SEL_JS) injectionTime: 1isize forMainFrameOnly: YES inContentWorld: world];
             let _: () = msg_send![ucc, addUserScript: script];
