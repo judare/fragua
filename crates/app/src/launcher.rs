@@ -301,6 +301,7 @@ pub struct ServerEntry {
 pub enum ProjectAction {
     Open,
     Claude(Option<PathBuf>, Option<String>),
+    Orca(Option<PathBuf>, Option<String>),
     Terminal(Option<PathBuf>, Option<String>),
     Ssh(String),
     Actions,
@@ -349,6 +350,7 @@ struct Extra {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Claude,
+    Orca,
     Terminal,
     Ssh(usize),
     /// Drill into a repository.
@@ -368,6 +370,7 @@ impl Kind {
     fn keywords(self) -> &'static [&'static str] {
         match self {
             Kind::Claude => &["claude", "cc", "ai"],
+            Kind::Orca => &["orca", "linear", "ai"],
             Kind::Terminal => &["terminal", "term", "shell", "sh"],
             Kind::Ssh(_) => &["ssh", "server", "servers"],
             Kind::Repo => &["repo", "repos", "repositories"],
@@ -386,6 +389,7 @@ impl Kind {
     fn icon(self) -> (&'static str, u32) {
         match self {
             Kind::Claude => ("icons/claude.svg", 0xd97757),
+            Kind::Orca => ("icons/orca.svg", 0x5b8def),
             Kind::Terminal => ("icons/terminal.svg", 0x98c379),
             Kind::Ssh(_) => ("icons/server.svg", 0x56b6c2),
             Kind::Repo => ("icons/repo.svg", theme::ACCENT),
@@ -402,6 +406,7 @@ impl Kind {
     fn badge(self) -> &'static str {
         match self {
             Kind::Claude => "Claude Code",
+            Kind::Orca => "Orca",
             Kind::Terminal => "Terminal",
             Kind::Ssh(_) => "SSH",
             Kind::Repo => "Repository",
@@ -436,6 +441,9 @@ fn build_cmds(projects: &[ProjectEntry]) -> Vec<Cmd> {
         };
         let pname = p.name.clone();
         add(None, false, Kind::Claude, "Open Claude Code".into(), pname.clone(), pname.clone());
+        if crate::plugins::enabled(crate::plugins::ORCA) {
+            add(None, false, Kind::Orca, "Open Orca".into(), pname.clone(), pname.clone());
+        }
         add(None, false, Kind::Terminal, "New terminal".into(), pname.clone(), pname.clone());
         for (si, s) in p.servers.iter().enumerate() {
             add(None, false, Kind::Ssh(si), format!("SSH · {}", s.name), format!("{pname} — {}", s.target), format!("{pname} {}", s.name));
@@ -458,6 +466,9 @@ fn build_cmds(projects: &[ProjectEntry]) -> Vec<Cmd> {
             let sub = format!("{pname} / {}", r.name);
             let target = format!("{pname} {}", r.name);
             add(Some(ri), true, Kind::Claude, "Open Claude Code".into(), sub.clone(), target.clone());
+            if crate::plugins::enabled(crate::plugins::ORCA) {
+                add(Some(ri), true, Kind::Orca, "Open Orca".into(), sub.clone(), target.clone());
+            }
             add(Some(ri), true, Kind::Terminal, "New terminal".into(), sub.clone(), target.clone());
             if let Some(web) = &r.web {
                 add(Some(ri), true, Kind::GitHub, "Open on the web".into(), web.trim_start_matches("https://").into(), target.clone());
@@ -534,6 +545,7 @@ impl EventEmitter<LauncherEvent> for Launcher {}
 
 const ALL_KEYWORDS: &[Kind] = &[
     Kind::Claude,
+    Kind::Orca,
     Kind::Terminal,
     Kind::Ssh(0),
     Kind::Repo,
@@ -953,6 +965,7 @@ impl Launcher {
         let web = repo.and_then(|r| r.web.clone());
         Some(match c.kind {
             Kind::Claude => Pick::Project(id, ProjectAction::Claude(cwd, repo_name)),
+            Kind::Orca => Pick::Project(id, ProjectAction::Orca(cwd, repo_name)),
             Kind::Terminal => Pick::Project(id, ProjectAction::Terminal(cwd, repo_name)),
             Kind::Ssh(si) => Pick::Project(id, ProjectAction::Ssh(p.servers.get(si)?.id.clone())),
             Kind::Repo => return None,
@@ -1391,7 +1404,7 @@ impl Render for Launcher {
                     .child(hint("⇥", "actions"))
                     .when(self.scope.is_some(), |d| d.child(hint("esc", "back")))
                     .child(div().flex_1())
-                    .child("ssh · claude · repo · actions · dev · gh · pr"),
+                    .child("ssh · claude · orca · repo · actions · dev · gh · pr"),
             )
     }
 }
