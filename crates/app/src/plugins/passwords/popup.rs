@@ -3,7 +3,9 @@
 //! * **Suggest**: under a focused login field, the accounts for that site / app. Clicking one
 //!   asks for Touch ID and fills the form. With the global hotkey it opens as a **picker**
 //!   (search box, ↑/↓, Enter, Esc) over every saved account.
-//! * **SavePrompt**: after a login in Brave/Chrome, "Save this password?" (or "Update…").
+//!   In Fragua's own browser the page reports the field (`WebField`) and is filled with
+//!   JavaScript instead of typing.
+//! * **SavePrompt**: after a login in a browser, "Save this password?" (or "Update…").
 
 use std::time::Duration;
 
@@ -106,6 +108,52 @@ fn close_window<V: 'static>(h: WindowHandle<V>, cx: &mut App) {
     let _ = h.update(cx, |_, window, _| window.remove_window());
 }
 
+/// A login field focused in Fragua's own browser.
+#[derive(Clone)]
+pub struct WebField {
+    /// Tab (web view) it belongs to.
+    pub view: u64,
+    pub host: String,
+    /// On screen, top-left origin (like an Accessibility frame).
+    pub frame: (f64, f64, f64, f64),
+    /// Writes the username and password into the page.
+    pub fill: std::rc::Rc<dyn Fn(&str, &str)>,
+}
+
+/// A login field of Fragua's browser got focus (`Some`) or focus left it / the page changed
+/// (`None` with the tab's id).
+pub fn on_web_focus(view: u64, field: Option<WebField>, cx: &mut App) {
+    let current = popups(cx).suggest.filter(|h| h.read(cx).is_ok_and(|s| s.web.as_ref().is_some_and(|w| w.view == view) && s.status.is_none()));
+    let Some(field) = field else {
+        if let Some(h) = current {
+            popups(cx).suggest = None;
+            close_window(h, cx);
+        }
+        return;
+    };
+    if super::suppressed() {
+        return;
+    }
+    if let Some(h) = popups(cx).suggest
+        && h.read(cx).is_ok_and(|s| s.picker || s.status.is_some())
+    {
+        return;
+    }
+    let matches = vault::matching(Some(&vault::host_of(&field.host)), None);
+    if matches.is_empty() {
+        if let Some(h) = current {
+            popups(cx).suggest = None;
+            close_window(h, cx);
+        }
+        return;
+    }
+    let (frame, host) = (field.frame, vault::host_of(&field.host));
+    show_at(None, Some(field), matches, false, Some(frame), cx);
+    if let Some(h) = popups(cx).suggest {
+        let _ = h.update(cx, |s, _, _| s.host = Some(host));
+    }
+}
+
 // ---- events from the watcher -----------------------------------------------------------------
 
 /// A login field got focus (`Some`) or focus left it (`None`).
@@ -158,13 +206,18 @@ pub fn on_hotkey(field: Option<Field>, front: Option<(String, String)>, cx: &mut
 }
 
 fn show(field: Option<Field>, matches: Vec<Entry>, picker: bool, cx: &mut App) {
+    let frame = field.as_ref().map(|f| f.frame);
+    show_at(field, None, matches, picker, frame, cx);
+}
+
+fn show_at(field: Option<Field>, web: Option<WebField>, matches: Vec<Entry>, picker: bool, frame: Option<(f64, f64, f64, f64)>, cx: &mut App) {
     if let Some(h) = popups(cx).suggest.take() {
         close_window(h, cx);
     }
     let rows = if picker { PICKER_ROWS } else { matches.len().clamp(1, SUGGEST_ROWS) };
     let h = HEAD_H + rows as f32 * ROW_H + FOOT_H + if picker { SEARCH_H } else { 0. } + 8.;
-    let bounds = match &field {
-        Some(f) => anchored(f.frame, h, cx),
+    let bounds = match frame {
+        Some(f) => anchored(f, h, cx),
         None => {
             let scr = cx.primary_display().map(|d| d.bounds()).unwrap_or(Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))));
             let c = scr.center();
@@ -173,7 +226,11 @@ fn show(field: Option<Field>, matches: Vec<Entry>, picker: bool, cx: &mut App) {
     };
     let opened = cx.open_window(options(bounds, picker, cx), |window, cx| {
         float_everywhere(window);
-        cx.new(|cx| Suggest::new(field, matches, picker, window, cx))
+        cx.new(|cx| {
+            let mut s = Suggest::new(field, matches, picker, window, cx);
+            s.web = web;
+            s
+        })
     });
     match opened {
         Ok(h) => popups(cx).suggest = Some(h),
@@ -185,6 +242,8 @@ fn show(field: Option<Field>, matches: Vec<Entry>, picker: bool, cx: &mut App) {
 
 pub struct Suggest {
     field: Option<Field>,
+    /// The field is in Fragua's browser (filled with JavaScript).
+    web: Option<WebField>,
     host: Option<String>,
     bundle: Option<String>,
     app_name: String,
@@ -249,7 +308,7 @@ impl Suggest {
         let host = field.as_ref().and_then(|f| f.host.clone());
         let bundle = field.as_ref().map(|f| f.bundle.clone()).filter(|b| !ax::is_browser(b));
         let app_name = field.as_ref().map(|f| f.app_name.clone()).unwrap_or_default();
-        Self { field, host, bundle, app_name, matches, all: if picker { vault::load() } else { Vec::new() }, picker, search, selected: 0, status: None, _subs: subs }
+        Self { field, web: None, host, bundle, app_name, matches, all: if picker { vault::load() } else { Vec::new() }, picker, search, selected: 0, status: None, _subs: subs }
     }
 
     /// What the list shows: this context's accounts, then (picker) the rest, filtered.
@@ -309,6 +368,39 @@ impl Suggest {
         }
         super::suppress(Duration::from_secs(30));
         let reason = format!("rellenar la contraseña de {}", e.title);
+        if let Some(web) = self.web.clone() {
+            cx.spawn_in(window, async move |this, cx| {
+                let user = e.username.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if !auth::authenticate(&reason) {
+                            return Err(None::<String>);
+                        }
+                        let pw = vault::password(&e.id).map_err(|err| Some(format!("{err:#}")))?;
+                        vault::touch(&e.id);
+                        Ok(pw)
+                    })
+                    .await;
+                super::suppress(Duration::from_millis(1500));
+                let _ = this.update_in(cx, |this, window, cx| match res {
+                    Ok(pw) => {
+                        this.close(window, cx);
+                        (web.fill)(&user, &pw);
+                    }
+                    Err(None) => {
+                        this.status = None;
+                        cx.notify();
+                    }
+                    Err(Some(msg)) => {
+                        this.status = Some(msg.into());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()

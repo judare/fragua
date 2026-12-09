@@ -32,7 +32,7 @@ use super::{Manifest, builtin, spec};
 
 pub const ABOUT: &str = r#"## Qué hace
 Guarda tus usuarios y contraseñas en el **Llavero** de macOS y los rellena donde inicies
-sesión: Brave, Chrome, Safari y apps de escritorio.
+sesión: el Navegador de Fragua, Brave, Chrome, Safari y apps de escritorio.
 
 - Al hacer clic en un campo de usuario o contraseña aparece una burbuja con las cuentas de
   ese sitio (o de esa app). Eliges una, pones la **huella** y Fragua escribe usuario y
@@ -92,7 +92,7 @@ pub fn suppress(d: Duration) {
     }
 }
 
-fn suppressed() -> bool {
+pub(crate) fn suppressed() -> bool {
     SUPPRESS_UNTIL.lock().ok().and_then(|s| *s).is_some_and(|t| Instant::now() < t)
 }
 
