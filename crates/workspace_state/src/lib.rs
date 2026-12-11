@@ -74,6 +74,25 @@ pub struct Project {
     /// When unset, `<state dir>/icons/<id>.{png,svg,webp,jpg}` is used if present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<PathBuf>,
+    /// A folder on a server (remote project): `root` is then a local mirror of its paths
+    /// ([`remote_mirror`]), listed and read over SSH, never a copy of the files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteRoot>,
+}
+
+/// Where a remote project lives.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteRoot {
+    pub server: SshServer,
+    /// Absolute folder on the server.
+    pub path: String,
+}
+
+/// Local stand-in for a remote project's folder: tree rows and open files use paths under it,
+/// which map 1:1 to paths under [`RemoteRoot::path`]. Opened files are cached here.
+pub fn remote_mirror(project_id: &str) -> PathBuf {
+    state_dir().join("remote").join(project_id)
 }
 
 /// An SSH destination. Only the key's *path* is stored, never key material or passwords.
@@ -171,6 +190,21 @@ impl WorkspaceState {
             id = format!("{base}-{n}");
             n += 1;
         }
+        id
+    }
+
+    /// A project for a folder on a server (see [`RemoteRoot`]). Same server and folder twice
+    /// gives the existing project.
+    pub fn add_remote_project(&mut self, remote: RemoteRoot) -> String {
+        if let Some(p) = self.projects.iter().find(|p| p.remote.as_ref().is_some_and(|r| r.server.destination() == remote.server.destination() && r.server.port_or_default() == remote.server.port_or_default() && r.path == remote.path)) {
+            return p.id.clone();
+        }
+        let folder = remote.path.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/");
+        let name = format!("{folder} [{}]", remote.server.name);
+        let id = self.unique_id(&slug(&format!("{}-{folder}", remote.server.name)));
+        let root = remote_mirror(&id);
+        let _ = std::fs::create_dir_all(&root);
+        self.projects.push(Project { id: id.clone(), name, root: Some(root), remote: Some(remote), ..Default::default() });
         id
     }
 }

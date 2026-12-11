@@ -246,6 +246,9 @@ pub struct TerminalSession {
     master_fd: i32,
     child_pid: u32,
     exited: bool,
+    /// What started this session, kept so it can be started again (`spawn_again`), e.g. an
+    /// `ssh` whose connection dropped.
+    config: SessionConfig,
 }
 
 impl TerminalSession {
@@ -254,6 +257,8 @@ impl TerminalSession {
         dims: TermDims,
         palette: Palette,
     ) -> Result<(Self, UnboundedReceiver<Event>)> {
+        // Restored output is a one-off; drop it so spawn_again starts clean.
+        let again = SessionConfig { restore: None, ..config.clone() };
         let mut env = config.env;
         env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
         env.entry("COLORTERM".into()).or_insert_with(|| "truecolor".into());
@@ -319,9 +324,24 @@ impl TerminalSession {
                 master_fd,
                 child_pid,
                 exited: false,
+                config: again,
             },
             rx,
         ))
+    }
+
+    /// Start the same program again in a new session (same command, env, cwd and palette),
+    /// e.g. an `ssh` whose connection dropped.
+    pub fn spawn_again(&self) -> Result<(Self, UnboundedReceiver<Event>)> {
+        Self::spawn(self.config.clone(), self.dims, self.palette.clone())
+    }
+
+    /// [`spawn_again`](Self::spawn_again) with the environment adjusted first (e.g. a fresh
+    /// one-shot askpass token for ssh).
+    pub fn spawn_again_with(&self, env: impl FnOnce(&mut HashMap<String, String>)) -> Result<(Self, UnboundedReceiver<Event>)> {
+        let mut config = self.config.clone();
+        env(&mut config.env);
+        Self::spawn(config, self.dims, self.palette.clone())
     }
 
     /// Theme switch: later snapshots and OSC 4/10/11 color queries use the new palette.

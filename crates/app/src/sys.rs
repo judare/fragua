@@ -125,7 +125,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     c
 }
 
-// --- Disk helpers for the "Espacio en disco" plugin (drives, free space, Recycle Bin). ---
+// --- Disk helpers ("Espacio en disco") and OS secret store (SSH passwords). ---
 
 #[cfg(windows)]
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -233,6 +233,93 @@ pub fn empty_trash(drive: Option<&std::path::Path>) -> std::io::Result<()> {
         let out = std::process::Command::new("gio").args(["trash", "--empty"]).output()?;
         if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
     }
+}
+
+/// Store a secret under `service` + `account`. `label` is what the user sees in Keychain Access.
+pub fn secret_set(service: &str, account: &str, label: &str, value: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = command("/usr/bin/security")
+            .args(["add-generic-password", "-U", "-s", service, "-a", account, "-l", label, "-w", value])
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Credentials::{CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW};
+        let target = wide(std::ffi::OsStr::new(&format!("{service}:{account}")));
+        let user = wide(std::ffi::OsStr::new(account));
+        let comment = wide(std::ffi::OsStr::new(label));
+        let blob = value.as_bytes();
+        // SAFETY: every pointer refers to a local buffer alive for the call.
+        let ok = unsafe {
+            let mut c: CREDENTIALW = std::mem::zeroed();
+            c.Type = CRED_TYPE_GENERIC;
+            c.TargetName = target.as_ptr() as *mut u16;
+            c.UserName = user.as_ptr() as *mut u16;
+            c.Comment = comment.as_ptr() as *mut u16;
+            c.CredentialBlobSize = blob.len() as u32;
+            c.CredentialBlob = blob.as_ptr() as *mut u8;
+            c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            CredWriteW(&c, 0) != 0
+        };
+        if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = (service, account, label, value);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no credential store on this OS yet"))
+    }
+}
+
+/// Read a secret stored with [`secret_set`].
+pub fn secret_get(service: &str, account: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = command("/usr/bin/security").args(["find-generic-password", "-s", service, "-a", account, "-w"]).stdin(std::process::Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW};
+        let target = wide(std::ffi::OsStr::new(&format!("{service}:{account}")));
+        // SAFETY: CredReadW allocates the struct; read its blob, then free it.
+        unsafe {
+            let mut c: *mut CREDENTIALW = std::ptr::null_mut();
+            if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut c) == 0 || c.is_null() {
+                return None;
+            }
+            let blob = std::slice::from_raw_parts((*c).CredentialBlob, (*c).CredentialBlobSize as usize);
+            let v = String::from_utf8(blob.to_vec()).ok();
+            CredFree(c as *const std::ffi::c_void);
+            v.filter(|s| !s.is_empty())
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = (service, account);
+        None
+    }
+}
+
+/// Delete a secret stored with [`secret_set`] (no error if it isn't there).
+pub fn secret_delete(service: &str, account: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = command("/usr/bin/security").args(["delete-generic-password", "-s", service, "-a", account]).stdin(std::process::Stdio::null()).output();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
+        let target = wide(std::ffi::OsStr::new(&format!("{service}:{account}")));
+        // SAFETY: NUL-terminated wide string.
+        unsafe {
+            CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = (service, account);
 }
 
 #[cfg(test)]

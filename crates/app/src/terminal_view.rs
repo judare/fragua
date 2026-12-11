@@ -195,8 +195,24 @@ pub struct TerminalView {
     search: Option<TermSearch>,
     /// Debounced re-search while output arrives with the find bar open.
     search_refresh: Option<Task<()>>,
+    /// SSH tab that connects again by itself when the link drops.
+    pub reconnect: Option<Reconnect>,
+    /// Pending reconnect attempt (the tab shows "Reconectando…" meanwhile).
+    reconnect_task: Option<Task<()>>,
     _events: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A remote tab's reconnect state. The same `ssh` command runs again (its shell lives in a
+/// tmux session on the server, so reconnecting reattaches).
+pub struct Reconnect {
+    pub server: workspace_state::SshServer,
+    /// tmux session on the server (ended when the user closes the tab).
+    pub session: String,
+    started: std::time::Instant,
+    ever_connected: bool,
+    down_since: Option<std::time::Instant>,
+    attempt: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -220,7 +236,7 @@ impl TerminalView {
     pub fn new(
         jt_id: String,
         session: TerminalSession,
-        mut rx: futures::channel::mpsc::UnboundedReceiver<terminal_engine::RawEvent>,
+        rx: futures::channel::mpsc::UnboundedReceiver<terminal_engine::RawEvent>,
         initial_cwd: Option<PathBuf>,
         repository: Option<String>,
         font_size: f32,
@@ -229,14 +245,7 @@ impl TerminalView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
 
-        let events = cx.spawn(async move |this, cx| {
-            while let Some(event) = rx.next().await {
-                let alive = this.update(cx, |view, cx| view.handle_session_event(event, cx));
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
+        let events = Self::listen(rx, cx);
 
         let subscriptions = vec![
             cx.on_focus(&focus_handle, window, |view, _, cx| {
@@ -283,6 +292,8 @@ impl TerminalView {
             preview: None,
             search: None,
             search_refresh: None,
+            reconnect: None,
+            reconnect_task: None,
             _events: events,
             _subscriptions: subscriptions,
         }
@@ -603,6 +614,69 @@ impl TerminalView {
         self.session.dump_ansi(SCROLLBACK_KEEP_LINES)
     }
 
+    /// Forward a session's events to this view until it ends or the view is dropped.
+    fn listen(mut rx: futures::channel::mpsc::UnboundedReceiver<terminal_engine::RawEvent>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.next().await {
+                let alive = this.update(cx, |view, cx| view.handle_session_event(event, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Make this SSH tab reconnect by itself after a dropped connection; `session` names its
+    /// tmux session on the server.
+    pub fn enable_reconnect(&mut self, server: workspace_state::SshServer, session: String) {
+        self.reconnect = Some(Reconnect { server, session, started: std::time::Instant::now(), ever_connected: false, down_since: None, attempt: 0 });
+    }
+
+    /// The session ended: schedule a new connection when the policy says so. False = it's a
+    /// normal exit (handled as usual).
+    fn schedule_reconnect(&mut self, code: Option<i32>, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.reconnect.as_mut() else { return false };
+        let now = std::time::Instant::now();
+        if now.duration_since(r.started) >= ssh_remote::CONNECTED_AFTER {
+            // It had been up: a fresh outage starts now.
+            r.ever_connected = true;
+            r.down_since = None;
+            r.attempt = 0;
+        }
+        let down_since = *r.down_since.get_or_insert(now);
+        if !ssh_remote::should_reconnect(code, r.ever_connected, now.duration_since(down_since)) {
+            return false;
+        }
+        let delay = ssh_remote::reconnect_delay(r.attempt);
+        r.attempt += 1;
+        self.reconnect_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| view.reconnect_now(cx));
+        }));
+        cx.notify();
+        true
+    }
+
+    /// Connect again right away (also the banner's "Reintentar").
+    pub fn reconnect_now(&mut self, cx: &mut Context<Self>) {
+        self.reconnect_task = None;
+        let Some(r) = self.reconnect.as_mut() else { return };
+        r.started = std::time::Instant::now();
+        let server = r.server.clone();
+        match self.session.spawn_again_with(|env| crate::remote_project::set_askpass_env(&server, false, env)) {
+            Ok((session, rx)) => {
+                // The old session already ended (ssh exited); dropping it closes its console.
+                self.session = session;
+                self._events = Self::listen(rx, cx);
+                self.exit_code = None;
+            }
+            Err(_) => {
+                self.schedule_reconnect(Some(ssh_remote::CONNECTION_LOST), cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn has_exited(&self) -> bool {
         self.exit_code.is_some()
     }
@@ -646,6 +720,10 @@ impl TerminalView {
             SessionEvent::Bell => {}
             SessionEvent::ClipboardStore(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             SessionEvent::Exited(code) => {
+                // A remote tab whose link dropped reconnects itself instead of ending.
+                if self.schedule_reconnect(code, cx) {
+                    return;
+                }
                 self.exit_code = Some(code);
                 self.clear_attention(cx);
                 cx.emit(TerminalViewEvent::Exited(code));
@@ -1184,6 +1262,27 @@ impl Render for TerminalView {
                     this.clear_preview(cx);
                 }
             }))
+            .when_some(self.reconnect.as_ref().filter(|_| self.reconnect_task.is_some()), |el, r| {
+                el.child(
+                    div()
+                        .id("reconnecting")
+                        .px(px(12.))
+                        .py(px(6.))
+                        .flex()
+                        .gap(px(10.))
+                        .text_size(px(12.))
+                        .text_color(theme::rgb(theme::TEXT_MUTED))
+                        .child(format!("Se perdió la conexión con {}. Reconectando…", r.server.name))
+                        .child(
+                            div()
+                                .id("reconnect-now")
+                                .cursor_pointer()
+                                .text_color(theme::rgb(theme::ACCENT))
+                                .child("Reintentar")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reconnect_now(cx))),
+                        ),
+                )
+            })
             .when_some(exited, |el, code| {
                 let msg = match code {
                     Some(c) => format!("Process exited with code {c}. ⌘W to close."),

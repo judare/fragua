@@ -46,6 +46,8 @@ mod ports;
 #[cfg_attr(not(target_os = "macos"), path = "power_stub.rs")]
 mod power;
 mod quick_open;
+mod remote_picker;
+mod remote_project;
 mod search_panel;
 mod servers_panel;
 mod shell_env;
