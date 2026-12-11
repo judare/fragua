@@ -61,7 +61,7 @@ pub const DESKTOP: &str = "desktop";
 pub const ORCA: &str = "orca";
 
 /// Built-ins that start switched off (they need permissions and act in other apps).
-const DEFAULT_OFF: &[&str] = &[PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP];
+const DEFAULT_OFF: &[&str] = &[PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA];
 
 /// Turning these off only takes effect after this long.
 const OFF_DELAY_SECS: i64 = 24 * 3600;

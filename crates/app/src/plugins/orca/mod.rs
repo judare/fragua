@@ -21,7 +21,7 @@ Abre **Orca** desde Fragua y muestra sus worktrees en la barra lateral.
 Usa el CLI incluido en Orca.app (`/Applications/Orca.app/Contents/Resources/bin/orca`) o el
 comando `orca` de tu PATH. Si Orca está cerrado, el panel lo indica."#;
 
-use super::{Manifest, builtin, spec};
+use super::{Manifest, builtin, spec, spec_off};
 
 pub fn manifest() -> Manifest {
     builtin(
@@ -30,7 +30,7 @@ pub fn manifest() -> Manifest {
         "icons/orca.svg",
         "Workspace de Orca: pestaña Orca (⌘⌥O), Orca por defecto al abrir proyecto y tablero lateral de worktrees.",
         vec![
-            spec("default_tab", "Abrir Orca por defecto", "Al abrir un proyecto, crea la pestaña Orca en vez de Claude."),
+            spec_off("default_tab", "Abrir Orca por defecto", "Al abrir un proyecto, crea la pestaña Orca en vez de Claude."),
             spec("board", "Panel de worktrees", "Muestra la pestaña lateral «Orca worktrees»."),
         ],
     )
