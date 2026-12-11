@@ -338,6 +338,7 @@ impl BrowserPage {
                 }
             }
             WebEvent::Started => {
+                Self::suggest_logins(&web, None, cx);
                 self.error = None;
                 self.blocked = None;
                 if !self.selection.is_empty() {
@@ -396,6 +397,8 @@ impl BrowserPage {
                 self.loading = false;
             }
             WebEvent::Crashed => web.reload(),
+            WebEvent::Login(c) => self.offer_save(c, cx),
+            WebEvent::LoginField(field) => Self::suggest_logins(&web, field, cx),
             WebEvent::Download { name, path, state } => {
                 if state == DownloadState::Done {
                     crate::notify::notify(crate::notify::Source::Plain, "Descarga completa", "", &name);
@@ -404,6 +407,60 @@ impl BrowserPage {
             }
         }
         cx.notify();
+    }
+
+    /// A login field got focus in the page: the password manager's accounts for this site
+    /// under it (picking one fills the form after Touch ID). `None` closes them.
+    fn suggest_logins(web: &Rc<WebView>, field: Option<(String, (f64, f64, f64, f64))>, cx: &mut App) {
+        use crate::plugins::passwords::popup::{WebField, on_web_focus};
+        use crate::plugins::{PASSWORDS, setting};
+        let field = field.filter(|_| setting(PASSWORDS, "auto_suggest")).and_then(|(host, rect)| {
+            let frame = web.screen_rect(rect)?;
+            let weak = Rc::downgrade(web);
+            let fill = move |u: &str, p: &str| {
+                if let Some(w) = weak.upgrade() {
+                    w.focus();
+                    w.eval(&super::webview::fill_js(u, p));
+                }
+            };
+            Some(WebField { view: web.id, host, frame, fill: Rc::new(fill) })
+        });
+        on_web_focus(web.id, field, cx);
+    }
+
+    /// A login was sent: once it went through (its password field is gone: the page moved on,
+    /// or the form went away), the password manager offers to save or update it.
+    fn offer_save(&mut self, c: crate::plugins::passwords::browser::Capture, cx: &mut Context<Self>) {
+        use crate::plugins::{PASSWORDS, setting};
+        if !setting(PASSWORDS, "offer_save") {
+            return;
+        }
+        let Ok(pw) = serde_json::to_string(&c.password) else { return };
+        let check = format!(
+            "(function(){{var p={pw};return [].slice.call(document.querySelectorAll('input[type=password]')).some(function(i){{return i.value===p&&!!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}})?'still':'gone';}})()"
+        );
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let sent = this.update(cx, |p, _| {
+                let Some(web) = &p.web else { return false };
+                web.eval_with(&check, move |r| {
+                    let _ = tx.send(r);
+                });
+                true
+            });
+            if !matches!(sent, Ok(true)) {
+                return;
+            }
+            // An error means the page is changing: the login went through.
+            if let Ok(Ok(r)) = rx.await
+                && r == "still"
+            {
+                return;
+            }
+            let _ = cx.update(|cx| crate::plugins::passwords::popup::on_capture(c, cx));
+        })
+        .detach();
     }
 
     /// Tab icon for the current host: the saved one, or none until the page sends its links.

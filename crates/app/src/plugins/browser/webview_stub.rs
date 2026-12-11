@@ -20,6 +20,8 @@ pub enum WebEvent {
     Failed(String),
     Blocked(String),
     Crashed,
+    Login(crate::plugins::passwords::browser::Capture),
+    LoginField(Option<(String, (f64, f64, f64, f64))>),
     Download { name: String, path: PathBuf, state: DownloadState },
 }
 
@@ -72,6 +74,10 @@ impl WebView {
     pub fn snapshot(&self, _: Option<(f64, f64, f64, f64)>, _: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + 'static) {
         done(Err("unsupported".into()))
     }
+    pub fn screen_rect(&self, _: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+        None
+    }
+
     pub fn zoom(&self) -> f64 {
         1.
     }
@@ -97,4 +103,8 @@ pub fn enforce_blocking() {}
 
 pub fn import_cookies(_: &[super::import::Cookie]) -> usize {
     0
+}
+
+pub fn fill_js(_: &str, _: &str) -> String {
+    String::new()
 }

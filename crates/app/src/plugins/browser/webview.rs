@@ -53,6 +53,10 @@ pub enum WebEvent {
     Blocked(String),
     /// The page's process died (it's reloaded).
     Crashed,
+    /// A login form was sent (offered to the password manager once the login goes through).
+    Login(crate::plugins::passwords::browser::Capture),
+    /// A login field got focus (host and its rect in the page, CSS px), or lost it (`None`).
+    LoginField(Option<(String, (f64, f64, f64, f64))>),
     Download { name: String, path: PathBuf, state: DownloadState },
 }
 
@@ -80,6 +84,80 @@ unsafe impl objc::Encode for NSRect {
 const KVO_KEYS: &[&str] = &["title", "URL", "loading", "estimatedProgress", "canGoBack", "canGoForward"];
 const ICON_HANDLER: &str = "fraguaIcons";
 const SEL_HANDLER: &str = "fraguaSel";
+const LOGIN_HANDLER: &str = "fraguaLogin";
+const FIELD_HANDLER: &str = "fraguaLoginField";
+
+/// Posts the username and password of a login form when it's sent (submit, a click on its
+/// button, Enter). Runs in Fragua's own content world, so the page can't see or fake it.
+/// The username of a two-step login (email first, password on the next page) is kept in
+/// `sessionStorage`.
+const LOGIN_JS: &str = r#"(function(){
+if(window.__fgLogin)return;window.__fgLogin=1;
+var TXT=/^(text|email|tel|)$/,last='',lastAt=0;
+function vis(i){return !!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}
+function grab(root){
+ root=root||document;
+ var pws=[].slice.call(root.querySelectorAll('input[type=password]')).filter(function(i){return i.value&&vis(i);});
+ if(!pws.length)return;
+ var pw=pws[pws.length-1],ins=[].slice.call((pw.form||root).querySelectorAll('input')),at=ins.indexOf(pws[0]),u='';
+ for(var k=at-1;k>=0;k--){var t=(ins[k].getAttribute('type')||'text').toLowerCase();if(TXT.test(t)&&ins[k].value&&vis(ins[k])){u=ins[k].value;break;}}
+ if(!u){try{u=sessionStorage.getItem('__fgUser')||'';}catch(e){}}
+ var key=u+'\n'+pw.value,now=Date.now();
+ if(key===last&&now-lastAt<3000)return;
+ last=key;lastAt=now;
+ try{window.webkit.messageHandlers.fraguaLogin.postMessage(JSON.stringify({u:u,p:pw.value,h:location.host}));}catch(e){}
+}
+document.addEventListener('submit',function(e){grab(e.target);},true);
+document.addEventListener('click',function(e){var b=e.target&&e.target.closest&&e.target.closest('button,input[type=submit],[role=button]');if(b&&!/show|mostrar|ver|eye|toggle/i.test((b.getAttribute('aria-label')||'')+(b.className||'')))grab(b.form||b.closest('form'));},true);
+document.addEventListener('keydown',function(e){var t=e.target;if(e.key==='Enter'&&t&&t.tagName==='INPUT')grab(t.form);},true);
+document.addEventListener('change',function(e){var t=e.target;if(t&&t.tagName==='INPUT'&&TXT.test((t.getAttribute('type')||'text').toLowerCase())&&/user|mail|login|correo|usuario|ident|account|cuenta/i.test((t.name||'')+' '+(t.id||'')+' '+(t.autocomplete||'')+' '+(t.placeholder||''))&&t.value){try{sessionStorage.setItem('__fgUser',t.value);}catch(_){}}},true);
+if(window.top!==window)return;
+var USER=/user|mail|login|correo|usuario|ident|account|cuenta|phone|tel/i;
+function isLogin(t){
+ if(!t||t.tagName!=='INPUT'||!vis(t))return false;
+ var ty=(t.getAttribute('type')||'text').toLowerCase();
+ if(ty==='password')return (t.autocomplete||'')!=='new-password';
+ if(!TXT.test(ty))return false;
+ var h=(t.name||'')+' '+(t.id||'')+' '+(t.autocomplete||'')+' '+(t.placeholder||'')+' '+(t.getAttribute('aria-label')||'');
+ if(/search|buscar|query|^\s*q\s/i.test(h))return false;
+ if(t.form&&[].slice.call(t.form.querySelectorAll('input[type=password]')).some(vis))return true;
+ return USER.test(h);
+}
+var shown=false;
+function report(t){
+ try{
+  if(isLogin(t)){var r=t.getBoundingClientRect();shown=true;window.webkit.messageHandlers.fraguaLoginField.postMessage(JSON.stringify({h:location.host,x:r.left,y:r.top,w:r.width,ht:r.height}));}
+  else if(shown){shown=false;window.webkit.messageHandlers.fraguaLoginField.postMessage('{}');}
+ }catch(e){}
+}
+document.addEventListener('focusin',function(e){report(e.target);},true);
+document.addEventListener('focusout',function(){setTimeout(function(){var a=document.activeElement;if(!isLogin(a))report(a);},200);},true);
+window.addEventListener('scroll',function(){if(shown){shown=false;try{window.webkit.messageHandlers.fraguaLoginField.postMessage('{}');}catch(e){}}},true);
+if(document.activeElement&&document.activeElement!==document.body)report(document.activeElement);
+})();"#;
+
+/// Fills the login form of the focused field (or the first one) with `u` / `p`, the way typing
+/// would (native setter + input/change events, so frameworks notice).
+pub fn fill_js(username: &str, password: &str) -> String {
+    let u = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
+    let p = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(u,p){{
+var TXT=/^(text|email|tel|)$/;
+function vis(i){{return !!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}}
+function set(i,v){{var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');i.focus();if(d&&d.set)d.set.call(i,v);else i.value=v;i.dispatchEvent(new Event('input',{{bubbles:true}}));i.dispatchEvent(new Event('change',{{bubbles:true}}));}}
+var a=document.activeElement,root=(a&&a.form)||document;
+var pws=[].slice.call(root.querySelectorAll('input[type=password]')).filter(vis);
+if(!pws.length&&root!==document){{root=document;pws=[].slice.call(document.querySelectorAll('input[type=password]')).filter(vis);}}
+var pw=pws.length?pws[0]:null,user=null,ins=[].slice.call(root.querySelectorAll('input')).filter(vis);
+if(pw){{for(var k=ins.indexOf(pw)-1;k>=0;k--){{if(TXT.test((ins[k].getAttribute('type')||'text').toLowerCase())){{user=ins[k];break;}}}}}}
+if(!user&&a&&a.tagName==='INPUT'&&TXT.test((a.getAttribute('type')||'text').toLowerCase()))user=a;
+if(user&&u)set(user,u);
+if(pw)set(pw,p);
+var last=pw||user;if(last)last.focus();
+return 'ok';}})({u},{p})"#
+    )
+}
 /// Reports the selected text (debounced) so Claude Code gets it as context.
 const SEL_JS: &str = r#"(function(){var t=null,last='';document.addEventListener('selectionchange',function(){clearTimeout(t);t=setTimeout(function(){try{var s=String(window.getSelection()||'');if(s.length>20000)s=s.slice(0,20000);if(s!==last){last=s;window.webkit.messageHandlers.fraguaSel.postMessage(s);}}catch(e){}},250);});})();"#;
 /// Fixed id of Fragua's own website data store (cookies, storage), separate from Safari's.
@@ -466,6 +544,23 @@ fn delegate_class() -> &'static Class {
             send(web_id(this), WebEvent::Selection(text.chars().take(20_000).collect()));
             return;
         }
+        if name == FIELD_HANDLER {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let n = |k: &str| v[k].as_f64().unwrap_or(0.);
+            let field = v["h"].as_str().filter(|h| !h.is_empty()).map(|h| (h.to_string(), (n("x"), n("y"), n("w"), n("ht"))));
+            send(web_id(this), WebEvent::LoginField(field));
+            return;
+        }
+        if name == LOGIN_HANDLER {
+            if text.len() <= 16 * 1024
+                && let Ok(c) = serde_json::from_str::<crate::plugins::passwords::browser::Capture>(&text)
+                && !c.password.is_empty()
+                && !c.host.is_empty()
+            {
+                send(web_id(this), WebEvent::Login(c));
+            }
+            return;
+        }
         if text.len() > 64 * 1024 {
             return;
         }
@@ -621,6 +716,13 @@ impl WebView {
             let world: Id = msg_send![class!(WKContentWorld), defaultClientWorld];
             let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(ICON_HANDLER)];
             let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(SEL_HANDLER)];
+            let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(LOGIN_HANDLER)];
+            let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(FIELD_HANDLER)];
+            // Login forms can live in frames too (embedded sign-in).
+            let script: Id = msg_send![class!(WKUserScript), alloc];
+            let script: Id = msg_send![script, initWithSource: ns_string(LOGIN_JS) injectionTime: 1isize forMainFrameOnly: NO inContentWorld: world];
+            let _: () = msg_send![ucc, addUserScript: script];
+            let _: () = msg_send![script, release];
             let script: Id = msg_send![class!(WKUserScript), alloc];
             let script: Id = msg_send![script, initWithSource: ns_string(SEL_JS) injectionTime: 1isize forMainFrameOnly: YES inContentWorld: world];
             let _: () = msg_send![ucc, addUserScript: script];
@@ -819,6 +921,34 @@ impl WebView {
             }
             let _: () = msg_send![self.view, takeSnapshotWithConfiguration: cfg completionHandler: &*handler];
             let _: () = msg_send![cfg, release];
+        }
+    }
+
+    /// A rect of the page (CSS px from the top-left of the viewport) on screen, top-left origin
+    /// (like Accessibility frames). `None` while the view isn't in a window.
+    pub fn screen_rect(&self, r: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+        unsafe {
+            let win: Id = msg_send![self.view, window];
+            if win.is_null() {
+                return None;
+            }
+            let zoom: f64 = msg_send![self.view, pageZoom];
+            let mag: f64 = msg_send![self.view, magnification];
+            let k = zoom * if mag > 0. { mag } else { 1. };
+            let (x, y, w, h) = (r.0 * k, r.1 * k, r.2 * k, r.3 * k);
+            let b: NSRect = msg_send![self.view, bounds];
+            let flipped: BOOL = msg_send![self.view, isFlipped];
+            let fy = if flipped != NO { y } else { b.h - y - h };
+            let in_win: NSRect = msg_send![self.view, convertRect: NSRect { x, y: fy, w, h } toView: std::ptr::null_mut::<Object>()];
+            let s: NSRect = msg_send![win, convertRectToScreen: in_win];
+            let screens: Id = msg_send![class!(NSScreen), screens];
+            let count: usize = msg_send![screens, count];
+            if count == 0 {
+                return None;
+            }
+            let main: Id = msg_send![screens, objectAtIndex: 0usize];
+            let mf: NSRect = msg_send![main, frame];
+            Some((s.x, mf.h - (s.y + s.h), s.w, s.h))
         }
     }
 
