@@ -107,11 +107,17 @@ pub struct BrowserPage {
     pub full: bool,
     /// The page asked for GPUI's focus (applied in `render`, which has the window).
     focus_pending: bool,
+    /// Last username typed in a login form (host, username, when): a two-step login asks for the
+    /// password on another page. In memory only, for a few minutes.
+    login_user: Option<(String, String, std::time::Instant)>,
     _events: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<BrowserEvent> for BrowserPage {}
+
+/// How long a typed username waits for the password step of its login.
+const LOGIN_USER_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl BrowserPage {
     /// A tab for `url` (None: empty, address bar focused by the caller). `popup`: the view a page
@@ -152,6 +158,7 @@ impl BrowserPage {
             download: None,
             full: false,
             focus_pending: false,
+            login_user: None,
             _events: None,
             _subs: subs,
         };
@@ -338,7 +345,8 @@ impl BrowserPage {
                 }
             }
             WebEvent::Started => {
-                Self::suggest_logins(&web, None, cx);
+                // The page is going elsewhere: no suggestions, and no fill still waiting for Touch ID.
+                crate::plugins::passwords::popup::on_web_navigation(web.id, cx);
                 self.error = None;
                 self.blocked = None;
                 if !self.selection.is_empty() {
@@ -398,6 +406,7 @@ impl BrowserPage {
             }
             WebEvent::Crashed => web.reload(),
             WebEvent::Login(c) => self.offer_save(c, cx),
+            WebEvent::LoginUser { host, user } => self.login_user = Some((host, user, std::time::Instant::now())),
             WebEvent::LoginField(field) => Self::suggest_logins(&web, field, cx),
             WebEvent::Download { name, path, state } => {
                 if state == DownloadState::Done {
@@ -417,10 +426,15 @@ impl BrowserPage {
         let field = field.filter(|_| setting(PASSWORDS, "auto_suggest")).and_then(|(host, rect)| {
             let frame = web.screen_rect(rect)?;
             let weak = Rc::downgrade(web);
+            // Only into the page the account was picked for: not after it navigated, and not on
+            // another host (checked again in the page).
+            let (nav, expected) = (web.nav_count(), host.clone());
             let fill = move |u: &str, p: &str| {
-                if let Some(w) = weak.upgrade() {
+                if let Some(w) = weak.upgrade()
+                    && w.nav_count() == nav
+                {
                     w.focus();
-                    w.eval(&super::webview::fill_js(u, p));
+                    w.fill_login(&expected, u, p);
                 }
             };
             Some(WebField { view: web.id, host, frame, fill: Rc::new(fill) })
@@ -430,32 +444,34 @@ impl BrowserPage {
 
     /// A login was sent: once it went through (its password field is gone: the page moved on,
     /// or the form went away), the password manager offers to save or update it.
-    fn offer_save(&mut self, c: crate::plugins::passwords::browser::Capture, cx: &mut Context<Self>) {
+    fn offer_save(&mut self, mut c: crate::plugins::passwords::browser::Capture, cx: &mut Context<Self>) {
+        use crate::plugins::passwords::vault::registrable;
         use crate::plugins::{PASSWORDS, setting};
         if !setting(PASSWORDS, "offer_save") {
             return;
         }
-        let Ok(pw) = serde_json::to_string(&c.password) else { return };
-        let check = format!(
-            "(function(){{var p={pw};return [].slice.call(document.querySelectorAll('input[type=password]')).some(function(i){{return i.value===p&&!!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}})?'still':'gone';}})()"
-        );
+        if c.username.is_empty()
+            && let Some((host, user, at)) = &self.login_user
+            && at.elapsed() < LOGIN_USER_TTL
+            && registrable(host) == registrable(&c.host)
+        {
+            c.username = user.clone();
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
             let (tx, rx) = futures::channel::oneshot::channel();
             let sent = this.update(cx, |p, _| {
                 let Some(web) = &p.web else { return false };
-                web.eval_with(&check, move |r| {
-                    let _ = tx.send(r);
+                web.login_still_there(move |still| {
+                    let _ = tx.send(still);
                 });
                 true
             });
             if !matches!(sent, Ok(true)) {
                 return;
             }
-            // An error means the page is changing: the login went through.
-            if let Ok(Ok(r)) = rx.await
-                && r == "still"
-            {
+            // No answer means the page is changing: the login went through.
+            if let Ok(true) = rx.await {
                 return;
             }
             let _ = cx.update(|cx| crate::plugins::passwords::popup::on_capture(c, cx));

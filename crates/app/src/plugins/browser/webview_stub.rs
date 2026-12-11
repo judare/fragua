@@ -21,6 +21,7 @@ pub enum WebEvent {
     Blocked(String),
     Crashed,
     Login(crate::plugins::passwords::browser::Capture),
+    LoginUser { host: String, user: String },
     LoginField(Option<(String, (f64, f64, f64, f64))>),
     Download { name: String, path: PathBuf, state: DownloadState },
 }
@@ -71,6 +72,13 @@ impl WebView {
     pub fn eval_with(&self, _: &str, done: impl FnOnce(Result<String, String>) + 'static) {
         done(Err("unsupported".into()))
     }
+    pub fn nav_count(&self) -> u64 {
+        0
+    }
+    pub fn login_still_there(&self, done: impl FnOnce(bool) + 'static) {
+        done(false)
+    }
+    pub fn fill_login(&self, _: &str, _: &str, _: &str) {}
     pub fn snapshot(&self, _: Option<(f64, f64, f64, f64)>, _: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + 'static) {
         done(Err("unsupported".into()))
     }
@@ -105,6 +113,3 @@ pub fn import_cookies(_: &[super::import::Cookie]) -> usize {
     0
 }
 
-pub fn fill_js(_: &str, _: &str) -> String {
-    String::new()
-}

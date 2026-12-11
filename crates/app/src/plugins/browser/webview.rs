@@ -55,6 +55,8 @@ pub enum WebEvent {
     Crashed,
     /// A login form was sent (offered to the password manager once the login goes through).
     Login(crate::plugins::passwords::browser::Capture),
+    /// A username was typed in a login form (kept a few minutes for a two-step login).
+    LoginUser { host: String, user: String },
     /// A login field got focus (host and its rect in the page, CSS px), or lost it (`None`).
     LoginField(Option<(String, (f64, f64, f64, f64))>),
     Download { name: String, path: PathBuf, state: DownloadState },
@@ -88,29 +90,36 @@ const LOGIN_HANDLER: &str = "fraguaLogin";
 const FIELD_HANDLER: &str = "fraguaLoginField";
 
 /// Posts the username and password of a login form when it's sent (submit, a click on its
-/// button, Enter). Runs in Fragua's own content world, so the page can't see or fake it.
-/// The username of a two-step login (email first, password on the next page) is kept in
-/// `sessionStorage`.
+/// button, Enter). Runs in Fragua's own content world, so the page can't see or fake it, and
+/// keeps its state there (never in the page's storage): the last username typed (also posted
+/// without a password, so the app remembers it for a two-step login that changes page) and the
+/// password just sent, which `__fgLoginStill` (asked from the same world) compares with the
+/// form's to tell whether the login went through. The password never goes back into the page.
 const LOGIN_JS: &str = r#"(function(){
 if(window.__fgLogin)return;window.__fgLogin=1;
-var TXT=/^(text|email|tel|)$/,last='',lastAt=0;
+var TXT=/^(text|email|tel|)$/,last='',lastAt=0,lastUser='',sent='';
 function vis(i){return !!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}
+function post(o){try{window.webkit.messageHandlers.fraguaLogin.postMessage(JSON.stringify(o));}catch(e){}}
 function grab(root){
  root=root||document;
  var pws=[].slice.call(root.querySelectorAll('input[type=password]')).filter(function(i){return i.value&&vis(i);});
  if(!pws.length)return;
  var pw=pws[pws.length-1],ins=[].slice.call((pw.form||root).querySelectorAll('input')),at=ins.indexOf(pws[0]),u='';
  for(var k=at-1;k>=0;k--){var t=(ins[k].getAttribute('type')||'text').toLowerCase();if(TXT.test(t)&&ins[k].value&&vis(ins[k])){u=ins[k].value;break;}}
- if(!u){try{u=sessionStorage.getItem('__fgUser')||'';}catch(e){}}
+ if(!u)u=lastUser;
  var key=u+'\n'+pw.value,now=Date.now();
  if(key===last&&now-lastAt<3000)return;
- last=key;lastAt=now;
- try{window.webkit.messageHandlers.fraguaLogin.postMessage(JSON.stringify({u:u,p:pw.value,h:location.host}));}catch(e){}
+ last=key;lastAt=now;sent=pw.value;
+ post({u:u,p:pw.value,h:location.host});
 }
+window.__fgLoginStill=function(){
+ if(!sent)return 'gone';
+ return [].slice.call(document.querySelectorAll('input[type=password]')).some(function(i){return i.value===sent&&vis(i);})?'still':'gone';
+};
 document.addEventListener('submit',function(e){grab(e.target);},true);
 document.addEventListener('click',function(e){var b=e.target&&e.target.closest&&e.target.closest('button,input[type=submit],[role=button]');if(b&&!/show|mostrar|ver|eye|toggle/i.test((b.getAttribute('aria-label')||'')+(b.className||'')))grab(b.form||b.closest('form'));},true);
 document.addEventListener('keydown',function(e){var t=e.target;if(e.key==='Enter'&&t&&t.tagName==='INPUT')grab(t.form);},true);
-document.addEventListener('change',function(e){var t=e.target;if(t&&t.tagName==='INPUT'&&TXT.test((t.getAttribute('type')||'text').toLowerCase())&&/user|mail|login|correo|usuario|ident|account|cuenta/i.test((t.name||'')+' '+(t.id||'')+' '+(t.autocomplete||'')+' '+(t.placeholder||''))&&t.value){try{sessionStorage.setItem('__fgUser',t.value);}catch(_){}}},true);
+document.addEventListener('change',function(e){var t=e.target;if(t&&t.tagName==='INPUT'&&TXT.test((t.getAttribute('type')||'text').toLowerCase())&&/user|mail|login|correo|usuario|ident|account|cuenta/i.test((t.name||'')+' '+(t.id||'')+' '+(t.autocomplete||'')+' '+(t.placeholder||''))&&t.value&&t.value.length<=256){lastUser=t.value;post({u:t.value,h:location.host});}},true);
 if(window.top!==window)return;
 var USER=/user|mail|login|correo|usuario|ident|account|cuenta|phone|tel/i;
 function isLogin(t){
@@ -136,28 +145,30 @@ window.addEventListener('scroll',function(){if(shown){shown=false;try{window.web
 if(document.activeElement&&document.activeElement!==document.body)report(document.activeElement);
 })();"#;
 
-/// Fills the login form of the focused field (or the first one) with `u` / `p`, the way typing
-/// would (native setter + input/change events, so frameworks notice).
-pub fn fill_js(username: &str, password: &str) -> String {
-    let u = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
-    let p = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        r#"(function(u,p){{
+/// Body of the async function that fills the login form of the focused field (or the first
+/// one) with `u` / `p`, the way typing would (native setter + input/change events, so
+/// frameworks notice). Runs in Fragua's content world with the values as arguments (never
+/// formatted into source the page could see), and does nothing unless the page is still on
+/// host `h` (the one the account was picked for).
+const FILL_JS: &str = r#"if(location.host!==h)return 'host';
 var TXT=/^(text|email|tel|)$/;
-function vis(i){{return !!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}}
-function set(i,v){{var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');i.focus();if(d&&d.set)d.set.call(i,v);else i.value=v;i.dispatchEvent(new Event('input',{{bubbles:true}}));i.dispatchEvent(new Event('change',{{bubbles:true}}));}}
+function vis(i){return !!(i.offsetWidth||i.offsetHeight||i.getClientRects().length);}
+function set(i,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');i.focus();if(d&&d.set)d.set.call(i,v);else i.value=v;i.dispatchEvent(new Event('input',{bubbles:true}));i.dispatchEvent(new Event('change',{bubbles:true}));}
 var a=document.activeElement,root=(a&&a.form)||document;
 var pws=[].slice.call(root.querySelectorAll('input[type=password]')).filter(vis);
-if(!pws.length&&root!==document){{root=document;pws=[].slice.call(document.querySelectorAll('input[type=password]')).filter(vis);}}
+if(!pws.length&&root!==document){root=document;pws=[].slice.call(document.querySelectorAll('input[type=password]')).filter(vis);}
 var pw=pws.length?pws[0]:null,user=null,ins=[].slice.call(root.querySelectorAll('input')).filter(vis);
-if(pw){{for(var k=ins.indexOf(pw)-1;k>=0;k--){{if(TXT.test((ins[k].getAttribute('type')||'text').toLowerCase())){{user=ins[k];break;}}}}}}
+if(pw){for(var k=ins.indexOf(pw)-1;k>=0;k--){if(TXT.test((ins[k].getAttribute('type')||'text').toLowerCase())){user=ins[k];break;}}}
 if(!user&&a&&a.tagName==='INPUT'&&TXT.test((a.getAttribute('type')||'text').toLowerCase()))user=a;
 if(user&&u)set(user,u);
 if(pw)set(pw,p);
 var last=pw||user;if(last)last.focus();
-return 'ok';}})({u},{p})"#
-    )
-}
+return 'ok';"#;
+
+/// Asked (in Fragua's content world) a few seconds after a login was sent: is its password
+/// still in the form? (`LOGIN_JS` keeps it; the page never gets it.)
+const STILL_JS: &str = "(typeof window.__fgLoginStill==='function'?window.__fgLoginStill():'gone')";
+
 /// Reports the selected text (debounced) so Claude Code gets it as context.
 const SEL_JS: &str = r#"(function(){var t=null,last='';document.addEventListener('selectionchange',function(){clearTimeout(t);t=setTimeout(function(){try{var s=String(window.getSelection()||'');if(s.length>20000)s=s.slice(0,20000);if(s!==last){last=s;window.webkit.messageHandlers.fraguaSel.postMessage(s);}}catch(e){}},250);});})();"#;
 /// Fixed id of Fragua's own website data store (cookies, storage), separate from Safari's.
@@ -175,6 +186,8 @@ thread_local! {
     /// WKDownload → (owner view id, destination).
     static DOWNLOADS: RefCell<HashMap<usize, (u64, PathBuf)>> = RefCell::new(HashMap::new());
     static NEXT: Cell<u64> = const { Cell::new(1) };
+    /// Main-frame navigations started per view (a fill picked before one is dropped).
+    static NAVS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
     static STORE: Cell<Id> = const { Cell::new(std::ptr::null_mut()) };
     static RULES: RefCell<Rules> = RefCell::new(Rules::default());
 }
@@ -210,6 +223,28 @@ fn url_string(url: Id) -> String {
         return String::new();
     }
     unsafe { rust_string(msg_send![url, absoluteString]) }
+}
+
+/// A script message from the main frame, or from a frame of the same site as the page (a
+/// cross-site iframe's login isn't the page's).
+fn same_site_frame(message: Id) -> bool {
+    use crate::plugins::passwords::vault::{host_of, registrable};
+    unsafe {
+        let frame: Id = msg_send![message, frameInfo];
+        if frame.is_null() {
+            return false;
+        }
+        let main: BOOL = msg_send![frame, isMainFrame];
+        if main != NO {
+            return true;
+        }
+        let origin: Id = msg_send![frame, securityOrigin];
+        let fhost = if origin.is_null() { String::new() } else { rust_string(msg_send![origin, host]) };
+        let wv: Id = msg_send![message, webView];
+        let page = if wv.is_null() { String::new() } else { url_string(msg_send![wv, URL]) };
+        let (fhost, page) = (host_of(&fhost), host_of(&page));
+        !fhost.is_empty() && !page.is_empty() && registrable(&fhost) == registrable(&page)
+    }
 }
 
 fn send(id: u64, e: WebEvent) {
@@ -428,6 +463,7 @@ fn delegate_class() -> &'static Class {
     }
 
     extern "C" fn did_start(this: &Object, _: Sel, _wv: Id, _nav: Id) {
+        NAVS.with(|n| *n.borrow_mut().entry(web_id(this)).or_default() += 1);
         send(web_id(this), WebEvent::Started);
         mark_state(web_id(this));
     }
@@ -544,6 +580,11 @@ fn delegate_class() -> &'static Class {
             send(web_id(this), WebEvent::Selection(text.chars().take(20_000).collect()));
             return;
         }
+        if name == FIELD_HANDLER || name == LOGIN_HANDLER {
+            if !crate::plugins::enabled(crate::plugins::PASSWORDS) || !same_site_frame(message) {
+                return;
+            }
+        }
         if name == FIELD_HANDLER {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
             let n = |k: &str| v[k].as_f64().unwrap_or(0.);
@@ -552,12 +593,22 @@ fn delegate_class() -> &'static Class {
             return;
         }
         if name == LOGIN_HANDLER {
-            if text.len() <= 16 * 1024
-                && let Ok(c) = serde_json::from_str::<crate::plugins::passwords::browser::Capture>(&text)
-                && !c.password.is_empty()
-                && !c.host.is_empty()
-            {
-                send(web_id(this), WebEvent::Login(c));
+            if text.len() > 16 * 1024 {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+            let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+            let (user, password, host) = (s("u"), s("p"), s("h"));
+            if host.is_empty() {
+                return;
+            }
+            if password.is_empty() {
+                // Only a username (first step of a two-step login).
+                if !user.is_empty() {
+                    send(web_id(this), WebEvent::LoginUser { host, user });
+                }
+            } else {
+                send(web_id(this), WebEvent::Login(crate::plugins::passwords::browser::Capture { username: user, password, host }));
             }
             return;
         }
@@ -716,13 +767,17 @@ impl WebView {
             let world: Id = msg_send![class!(WKContentWorld), defaultClientWorld];
             let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(ICON_HANDLER)];
             let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(SEL_HANDLER)];
-            let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(LOGIN_HANDLER)];
-            let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(FIELD_HANDLER)];
-            // Login forms can live in frames too (embedded sign-in).
-            let script: Id = msg_send![class!(WKUserScript), alloc];
-            let script: Id = msg_send![script, initWithSource: ns_string(LOGIN_JS) injectionTime: 1isize forMainFrameOnly: NO inContentWorld: world];
-            let _: () = msg_send![ucc, addUserScript: script];
-            let _: () = msg_send![script, release];
+            // Logins are only watched with the password manager on (tabs opened after turning
+            // it on). Login forms can live in frames too (embedded sign-in); messages from
+            // frames of another site are dropped (`same_site_frame`).
+            if crate::plugins::enabled(crate::plugins::PASSWORDS) {
+                let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(LOGIN_HANDLER)];
+                let _: () = msg_send![ucc, addScriptMessageHandler: delegate contentWorld: world name: ns_string(FIELD_HANDLER)];
+                let script: Id = msg_send![class!(WKUserScript), alloc];
+                let script: Id = msg_send![script, initWithSource: ns_string(LOGIN_JS) injectionTime: 1isize forMainFrameOnly: NO inContentWorld: world];
+                let _: () = msg_send![ucc, addUserScript: script];
+                let _: () = msg_send![script, release];
+            }
             let script: Id = msg_send![class!(WKUserScript), alloc];
             let script: Id = msg_send![script, initWithSource: ns_string(SEL_JS) injectionTime: 1isize forMainFrameOnly: YES inContentWorld: world];
             let _: () = msg_send![ucc, addUserScript: script];
@@ -892,6 +947,43 @@ impl WebView {
         .copy();
         unsafe {
             let _: () = msg_send![self.view, evaluateJavaScript: ns_string(js) completionHandler: &*handler];
+        }
+    }
+
+    /// Main-frame navigations started so far (changes when the page goes elsewhere).
+    pub fn nav_count(&self) -> u64 {
+        NAVS.with(|n| n.borrow().get(&self.id).copied().unwrap_or(0))
+    }
+
+    /// Whether the login sent last in this page still has its password in the form (asked in
+    /// Fragua's content world: the page neither sees the question nor the password). `false`
+    /// when the page changed or can't answer.
+    pub fn login_still_there(&self, done: impl FnOnce(bool) + 'static) {
+        let done = RefCell::new(Some(done));
+        let handler = block::ConcreteBlock::new(move |result: Id, err: Id| {
+            let Some(f) = done.borrow_mut().take() else { return };
+            f(err.is_null() && js_value(result) == "still");
+        })
+        .copy();
+        unsafe {
+            let world: Id = msg_send![class!(WKContentWorld), defaultClientWorld];
+            let _: () = msg_send![self.view, evaluateJavaScript: ns_string(STILL_JS) inFrame: std::ptr::null_mut::<Object>() inContentWorld: world completionHandler: &*handler];
+        }
+    }
+
+    /// Fills the focused login form of the main frame with `username` / `password`, only while
+    /// it's still on `host` (checked in the page, right before writing). Runs in Fragua's content
+    /// world with the values as arguments.
+    pub fn fill_login(&self, host: &str, username: &str, password: &str) {
+        let handler = block::ConcreteBlock::new(|_: Id, _: Id| {}).copy();
+        unsafe {
+            let args: Id = msg_send![class!(NSMutableDictionary), new];
+            for (k, v) in [("h", host), ("u", username), ("p", password)] {
+                let _: () = msg_send![args, setObject: ns_string(v) forKey: ns_string(k)];
+            }
+            let world: Id = msg_send![class!(WKContentWorld), defaultClientWorld];
+            let _: () = msg_send![self.view, callAsyncJavaScript: ns_string(FILL_JS) arguments: args inFrame: std::ptr::null_mut::<Object>() inContentWorld: world completionHandler: &*handler];
+            let _: () = msg_send![args, release];
         }
     }
 
@@ -1090,6 +1182,7 @@ impl WebView {
         }
         SINKS.with(|s| s.borrow_mut().remove(&self.id));
         STATE_PENDING.with(|p| p.borrow_mut().remove(&self.id));
+        NAVS.with(|n| n.borrow_mut().remove(&self.id));
         self.deferred.borrow_mut().take();
         unsafe {
             for k in KVO_KEYS {

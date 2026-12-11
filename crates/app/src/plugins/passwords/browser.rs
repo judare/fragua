@@ -58,7 +58,7 @@ if(r&&r.p){
 return JSON.stringify({h:location.host,n:pws.length,cur:cur,sent:sent});})()"#;
 
 /// A login sent in the page.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Capture {
     #[serde(rename = "u")]
     pub username: String,
@@ -66,6 +66,13 @@ pub struct Capture {
     pub password: String,
     #[serde(rename = "h")]
     pub host: String,
+}
+
+/// Never prints the password.
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capture").field("username", &self.username).field("password", &"<redacted>").field("host", &self.host).finish()
+    }
 }
 
 /// Why JavaScript couldn't run (shown on the plugin page).

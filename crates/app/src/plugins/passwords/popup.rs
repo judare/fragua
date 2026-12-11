@@ -154,6 +154,16 @@ pub fn on_web_focus(view: u64, field: Option<WebField>, cx: &mut App) {
     }
 }
 
+/// The tab's page started going elsewhere: its suggestions close, even while a fill waits for
+/// Touch ID (that fill is dropped: the credentials were picked for the page that's leaving).
+pub fn on_web_navigation(view: u64, cx: &mut App) {
+    let Some(h) = popups(cx).suggest else { return };
+    if h.read(cx).is_ok_and(|s| s.web.as_ref().is_some_and(|w| w.view == view)) {
+        popups(cx).suggest = None;
+        close_window(h, cx);
+    }
+}
+
 // ---- events from the watcher -----------------------------------------------------------------
 
 /// A login field got focus (`Some`) or focus left it (`None`).

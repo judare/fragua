@@ -240,11 +240,44 @@ fn normalize_site(s: &str) -> Option<String> {
     (!h.is_empty() && h.contains(['.', ':']) || h == "localhost").then_some(h)
 }
 
-/// The domain a login belongs to: `accounts.google.com` → `google.com`, `x.co.uk` → `x.co.uk`.
+/// Shared hosting: every subdomain is someone else's site (`alice.github.io` isn't
+/// `bob.github.io`), so these work like public suffixes.
+const SHARED_HOSTS: &[&str] = &[
+    "github.io",
+    "gitlab.io",
+    "vercel.app",
+    "netlify.app",
+    "herokuapp.com",
+    "pages.dev",
+    "workers.dev",
+    "web.app",
+    "firebaseapp.com",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "appspot.com",
+    "onrender.com",
+    "fly.dev",
+    "glitch.me",
+    "blogspot.com",
+    "s3.amazonaws.com",
+];
+
+/// The shared-hosting suffix `h` is on or is (see `SHARED_HOSTS`).
+fn shared_suffix(h: &str) -> Option<&'static str> {
+    SHARED_HOSTS.iter().copied().find(|s| h == *s || h.strip_suffix(s).is_some_and(|r| r.ends_with('.')))
+}
+
+/// The domain a login belongs to: `accounts.google.com` → `google.com`, `x.co.uk` → `x.co.uk`,
+/// `a.alice.github.io` → `alice.github.io` (shared hosting: one site per subdomain).
 pub fn registrable(host: &str) -> String {
     let h = host_of(host);
     if h.parse::<std::net::IpAddr>().is_ok() || !h.contains('.') {
         return h;
+    }
+    if let Some(suffix) = shared_suffix(&h) {
+        let Some(rest) = h.strip_suffix(suffix).and_then(|r| r.strip_suffix('.')) else { return h };
+        let label = rest.rsplit('.').next().unwrap_or(rest);
+        return format!("{label}.{suffix}");
     }
     let parts: Vec<&str> = h.split('.').collect();
     let n = parts.len();
@@ -257,7 +290,17 @@ pub fn registrable(host: &str) -> String {
 pub fn applies(e: &Entry, host: Option<&str>, bundle: Option<&str>) -> bool {
     if let Some(h) = host.map(host_of).filter(|h| !h.is_empty()) {
         let reg = registrable(&h);
-        return e.sites.iter().any(|s| h == *s || h.ends_with(&format!(".{s}")) || registrable(s) == reg);
+        return e.sites.iter().any(|s| {
+            let s = host_of(s);
+            if s.is_empty() {
+                return false;
+            }
+            // On shared hosting only the site itself (a bare `github.io` matches nothing else).
+            if shared_suffix(&h).is_some() || shared_suffix(&s).is_some() {
+                return h == s || (shared_suffix(&s) != Some(s.as_str()) && h.ends_with(&format!(".{s}")) && registrable(&s) == reg);
+            }
+            h == s || h.ends_with(&format!(".{s}")) || registrable(&s) == reg
+        });
     }
     bundle.is_some_and(|b| e.apps.iter().any(|a| a.eq_ignore_ascii_case(b)))
 }
@@ -335,6 +378,32 @@ mod tests {
         assert!(!applies(&e, Some("https://evilgoogle.com"), None));
         assert!(applies(&e, None, Some("com.tinyspeck.slackmacgap")));
         assert!(!applies(&e, None, Some("com.apple.Terminal")));
+    }
+
+    #[test]
+    fn shared_hosting_is_one_site_per_subdomain() {
+        assert_eq!(registrable("victim.github.io"), "victim.github.io");
+        assert_eq!(registrable("docs.victim.github.io"), "victim.github.io");
+        assert_eq!(registrable("bucket.s3.amazonaws.com"), "bucket.s3.amazonaws.com");
+        assert_eq!(registrable("github.io"), "github.io");
+        assert_eq!(registrable("mygithub.io"), "mygithub.io");
+        let victim = Entry { sites: vec!["victim.github.io".into()], ..Default::default() };
+        assert!(applies(&victim, Some("https://victim.github.io/login"), None));
+        assert!(applies(&victim, Some("https://docs.victim.github.io/"), None));
+        assert!(!applies(&victim, Some("https://evil.github.io/login"), None));
+        assert!(!applies(&victim, Some("https://github.io/"), None));
+        for (site, evil) in [("app.vercel.app", "evil.vercel.app"), ("x.herokuapp.com", "y.herokuapp.com"), ("a.pages.dev", "b.pages.dev"), ("me.blogspot.com", "you.blogspot.com")] {
+            let e = Entry { sites: vec![site.into()], ..Default::default() };
+            assert!(applies(&e, Some(site), None), "{site}");
+            assert!(!applies(&e, Some(evil), None), "{evil} got {site}");
+        }
+        // A bare suffix saved as a site matches no one's subdomain.
+        let bare = Entry { sites: vec!["github.io".into()], ..Default::default() };
+        assert!(!applies(&bare, Some("evil.github.io"), None));
+        assert!(applies(&bare, Some("github.io"), None));
+        // Ordinary sites keep matching their subdomains.
+        let g = Entry { sites: vec!["github.com".into()], ..Default::default() };
+        assert!(applies(&g, Some("gist.github.com"), None));
     }
 
     #[test]
