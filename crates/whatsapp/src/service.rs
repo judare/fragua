@@ -70,6 +70,10 @@ struct Shared {
     members: Mutex<HashMap<String, Vec<GroupMember>>>,
     /// Background media prefetch: a few downloads at a time (see `prefetch`).
     prefetch_slots: tokio::sync::Semaphore,
+    /// The user is reading WhatsApp in Fragua right now (see `set_active`).
+    active: std::sync::atomic::AtomicBool,
+    /// The presence last sent to the server (`None`: not since connecting).
+    presence_sent: Mutex<Option<bool>>,
 }
 
 impl Shared {
@@ -190,6 +194,8 @@ impl WhatsApp {
                 transcribing: Mutex::new(HashSet::new()),
                 members: Mutex::new(HashMap::new()),
                 prefetch_slots: tokio::sync::Semaphore::new(4),
+                active: std::sync::atomic::AtomicBool::new(false),
+                presence_sent: Mutex::new(None),
                 whisper: tokio::sync::Mutex::new(()),
             });
             let wa = WhatsApp { shared, rt };
@@ -270,6 +276,16 @@ impl WhatsApp {
             shared.set_status(Status::Idle);
             shared.emit(Update::Chats);
         });
+    }
+
+    /// Whether the user is reading WhatsApp in Fragua (window in front, WhatsApp on screen,
+    /// not idle). Like WhatsApp Web: only then is this device "online"; otherwise it's
+    /// "unavailable", so the phone keeps getting notified of new messages.
+    pub fn set_active(&self, active: bool) {
+        self.shared.active.store(active, std::sync::atomic::Ordering::Relaxed);
+        let Some(client) = self.shared.client() else { return };
+        let shared = self.shared.clone();
+        self.rt.spawn(async move { sync_presence(&shared, &client, false).await });
     }
 
     pub fn set_open(&self, chat: &str, open: bool) {
@@ -839,6 +855,9 @@ async fn run_bot(shared: Arc<Shared>) -> anyhow::Result<()> {
             // Shown on the phone under "Linked devices" (sent when linking): a Mac desktop app.
             whatsapp_rust::wacore::store::DevicePropsOverride::new().with_os("Mac OS").with_platform_type(wa::device_props::PlatformType::Desktop),
         )
+        // Fragua stays connected all day: it says when it's online itself (`set_active`), so
+        // the phone keeps getting notifications while WhatsApp isn't being read here.
+        .with_presence_policy(whatsapp_rust::PresencePolicy::Manual)
         .on_event(move |event, client| {
             let shared = ev_shared.clone();
             async move { on_event(&shared, &event, &client).await }
@@ -1074,7 +1093,28 @@ fn mute_until(ts: Option<i64>) -> i64 {
     }
 }
 
+/// Tells the server whether this device is where the user reads (`available`) or not
+/// (`unavailable`: the phone is notified). Only when it changed, or always with `force`.
+async fn sync_presence(shared: &Arc<Shared>, client: &Arc<Client>, force: bool) {
+    let want = shared.active.load(std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut sent = shared.presence_sent.lock().unwrap();
+        if !force && *sent == Some(want) {
+            return;
+        }
+        *sent = Some(want);
+    }
+    let presence = client.presence();
+    let r = if want { presence.set_available().await } else { presence.set_unavailable().await };
+    if r.is_err() {
+        // Try again at the next change / reconnect.
+        *shared.presence_sent.lock().unwrap() = None;
+    }
+}
+
 async fn after_connect(shared: &Arc<Shared>, client: &Arc<Client>) {
+    // The server may still hold this device as online from before: say where the user is.
+    sync_presence(shared, client, true).await;
     flush_outbox(shared, client).await;
     refresh_groups(shared, client).await;
     fetch_avatars(shared.clone(), client.clone());
