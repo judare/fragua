@@ -5923,8 +5923,10 @@ name = "ssh_remote"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "serde_json",
+ "windows-sys 0.59.0",
  "workspace_state",
 ]
 

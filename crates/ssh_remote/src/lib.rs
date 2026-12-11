@@ -7,6 +7,10 @@
 //! passwords / passphrases / new host keys get answered.
 
 pub mod mcp;
+pub mod ssh_config;
+pub mod connection;
+pub mod askpass;
+mod os;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +22,7 @@ use workspace_state::SshServer;
 
 /// Where ControlMaster sockets live. Kept short: macOS limits socket paths to 104 bytes.
 pub fn control_dir() -> PathBuf {
-    let d = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".ssh/jt-cm");
+    let d = os::home_dir().join(".ssh/jt-cm");
     let _ = std::fs::create_dir_all(&d);
     #[cfg(unix)]
     {
@@ -30,13 +34,14 @@ pub fn control_dir() -> PathBuf {
 
 /// Common `-o` options. `batch`: never prompt (background work).
 pub fn base_options(server: &SshServer, batch: bool) -> Vec<String> {
-    let mut v: Vec<String> = vec![
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        format!("ControlPath={}/%C", control_dir().display()),
-        "-o".into(),
-        "ControlPersist=300".into(),
+    let mut v: Vec<String> = Vec::new();
+    // Windows' OpenSSH has no connection multiplexing (ControlMaster needs Unix sockets):
+    // every operation opens its own connection there, so background work needs a key or
+    // ssh-agent (BatchMode can't answer a password).
+    if cfg!(unix) {
+        v.extend(["-o".into(), "ControlMaster=auto".into(), "-o".into(), format!("ControlPath={}/%C", control_dir().display()), "-o".into(), "ControlPersist=300".into()]);
+    }
+    v.extend([
         "-o".into(),
         "ServerAliveInterval=30".into(),
         "-o".into(),
@@ -44,7 +49,7 @@ pub fn base_options(server: &SshServer, batch: bool) -> Vec<String> {
         // First connection to a new host trusts its key (TOFU); a *changed* key still fails.
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
-    ];
+    ]);
     if batch {
         v.extend(["-o".into(), "BatchMode=yes".into()]);
     }
@@ -59,6 +64,67 @@ pub fn interactive_args(server: &SshServer) -> Vec<String> {
     let mut v = base_options(server, false);
     v.extend(["-p".into(), server.port_or_default().to_string(), server.destination()]);
     v
+}
+
+// ---- terminals that survive network changes --------------------------------------------------
+
+/// `ssh` exits with this when the connection itself fails or drops (as opposed to the remote
+/// shell's own exit status).
+pub const CONNECTION_LOST: i32 = 255;
+
+/// tmux session name for a terminal tab: stable for the tab's lifetime, safe in any shell.
+pub fn session_name(terminal_id: &str) -> String {
+    let id: String = terminal_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    format!("fragua-{id}")
+}
+
+/// `ssh` arguments for a terminal tab whose shell lives in a tmux session on the server: a
+/// dropped connection leaves it (and whatever runs in it) alive, and connecting again with the
+/// same `session` reattaches. Without tmux on the server it's a plain login shell, with a note.
+/// Keepalives are tighter than for background work so a dead link is noticed in ~15 s.
+pub fn persistent_shell_args(server: &SshServer, session: &str) -> Vec<String> {
+    persistent_shell_args_in(server, session, None)
+}
+
+/// [`persistent_shell_args`] starting in `dir` (a remote project's folder).
+pub fn persistent_shell_args_in(server: &SshServer, session: &str, dir: Option<&str>) -> Vec<String> {
+    // The first value of an option wins in ssh: these go before base_options.
+    let mut v: Vec<String> = ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec();
+    v.extend(base_options(server, false));
+    let (cd, tmux_dir) = match dir {
+        Some(d) => (format!("cd {} 2>/dev/null; ", shell_quote(d)), format!(" -c {}", shell_quote(d))),
+        None => (String::new(), String::new()),
+    };
+    let script = format!(
+        "{cd}if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {session}{tmux_dir}; \
+         else echo \"(Fragua: tmux is not installed on this server; this shell won't survive a disconnect)\"; \
+         exec \"${{SHELL:-/bin/sh}}\" -l; fi"
+    );
+    // sh -c: the user's login shell may not be POSIX (fish), sh always is.
+    v.extend(["-t".into(), "-p".into(), server.port_or_default().to_string(), server.destination(), "sh".into(), "-c".into(), shell_quote(&script)]);
+    v
+}
+
+/// End a tab's tmux session (the user closed the tab on purpose). Best effort.
+pub fn end_session(server: &SshServer, session: &str) {
+    let _ = exec(server, &format!("tmux kill-session -t {} 2>/dev/null; true", shell_quote(session)), Duration::from_secs(10));
+}
+
+/// Whether a terminal whose `ssh` just exited should connect again by itself.
+/// * Only for a lost connection, never for the shell's own exit (`exit`, detaching tmux).
+/// * Only once the session had really been up (`ever_connected`): a wrong password or a
+///   changed host key fails the same way, and must not loop.
+/// * Gives up after 30 minutes down.
+pub fn should_reconnect(exit_code: Option<i32>, ever_connected: bool, down_for: Duration) -> bool {
+    exit_code == Some(CONNECTION_LOST) && ever_connected && down_for < Duration::from_secs(30 * 60)
+}
+
+/// A session that stayed up this long counts as connected (got past login).
+pub const CONNECTED_AFTER: Duration = Duration::from_secs(10);
+
+/// Wait before reconnect attempt `attempt` (0-based): 1, 2, 4, 8, 16, then every 30 s.
+pub fn reconnect_delay(attempt: u32) -> Duration {
+    Duration::from_secs(1u64.checked_shl(attempt).unwrap_or(u64::MAX).min(30))
 }
 
 /// POSIX single-quote a string for a remote shell.
@@ -86,21 +152,13 @@ const MAX_OUTPUT: usize = 200_000;
 pub fn exec(server: &SshServer, cmd: &str, timeout: Duration) -> Result<ExecOutput> {
     let mut args = base_options(server, true);
     args.extend(["-p".into(), server.port_or_default().to_string(), "-T".into(), server.destination(), "--".into(), cmd.to_string()]);
-    run_with_timeout(Command::new("ssh").args(&args), None, timeout)
+    run_with_timeout(os::command("ssh").args(&args), None, timeout)
 }
 
 fn run_with_timeout(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<ExecOutput> {
+    // Own process group + no console window on Windows, so a timeout can stop the whole tree.
+    os::new_process_group(cmd);
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let mut child = cmd
         .spawn()
         .context("failed to run ssh (is OpenSSH installed?)")?;
@@ -127,13 +185,7 @@ fn run_with_timeout(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) 
             break st.code();
         }
         if start.elapsed() > timeout {
-            // SAFETY: kill(2) on the process group we created.
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL)
-            };
-            #[cfg(not(unix))]
-            let _ = child.kill();
+            os::kill_tree(child.id());
             let _ = child.wait();
             break None;
         }
@@ -150,7 +202,7 @@ fn run_with_timeout(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) 
 fn sftp_batch(server: &SshServer, script: &str, timeout: Duration) -> Result<String> {
     let mut args = base_options(server, true);
     args.extend(["-P".into(), server.port_or_default().to_string(), "-b".into(), "-".into(), server.destination()]);
-    let out = run_with_timeout(Command::new("sftp").args(&args), Some(script.as_bytes()), timeout)?;
+    let out = run_with_timeout(os::command("sftp").args(&args), Some(script.as_bytes()), timeout)?;
     match out.code {
         Some(0) => Ok(out.stdout),
         None => bail!("sftp timed out"),
@@ -294,7 +346,7 @@ pub fn check(server: &SshServer) -> Result<()> {
 pub fn disconnect(server: &SshServer) {
     let mut args = base_options(server, true);
     args.extend(["-p".into(), server.port_or_default().to_string(), "-O".into(), "exit".into(), server.destination()]);
-    let _ = Command::new("ssh").args(&args).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = os::command("ssh").args(&args).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 pub fn join_remote(dir: &str, name: &str) -> String {
@@ -313,6 +365,56 @@ pub fn parent_remote(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_names_are_shell_safe() {
+        assert_eq!(session_name("t123-4"), "fragua-t123-4");
+        assert_eq!(session_name("a b;$(x)"), "fragua-abx");
+    }
+
+    #[test]
+    fn persistent_shell_uses_tmux_with_fast_keepalive() {
+        let a = persistent_shell_args(&server(), "fragua-t1");
+        // Tighter keepalive comes first (first value wins in ssh).
+        let first_alive = a.iter().position(|x| x.starts_with("ServerAliveInterval=")).unwrap();
+        assert_eq!(a[first_alive], "ServerAliveInterval=5");
+        assert!(a.contains(&"-t".to_string()));
+        let dest = a.iter().position(|x| x == "deploy@10.0.0.5").expect("destination");
+        assert_eq!(&a[dest + 1..dest + 3], &["sh".to_string(), "-c".to_string()]);
+        let script = &a[dest + 3];
+        assert!(script.contains("tmux new-session -A -s fragua-t1"), "{script}");
+        assert!(script.starts_with('\'') && script.ends_with('\''), "quoted as one remote word: {script}");
+        assert_eq!(a[a.iter().position(|x| x == "-p").unwrap() + 1], "2222");
+    }
+
+    #[test]
+    fn persistent_shell_in_a_folder() {
+        let a = persistent_shell_args_in(&server(), "fragua-t1", Some("/srv/app"));
+        let script = a.last().unwrap();
+        // Inner quotes of the folder, escaped once more by the outer quoting.
+        assert!(script.contains(r"cd '\''/srv/app'\'' 2>/dev/null;"), "{script}");
+        assert!(script.contains(r"new-session -A -s fragua-t1 -c '\''/srv/app'\''"), "{script}");
+    }
+
+    #[test]
+    fn reconnect_policy() {
+        let lost = Some(CONNECTION_LOST);
+        assert!(should_reconnect(lost, true, Duration::from_secs(5)));
+        // The shell exited on its own (exit, tmux detach, a failing command): close normally.
+        assert!(!should_reconnect(Some(0), true, Duration::ZERO));
+        assert!(!should_reconnect(Some(1), true, Duration::ZERO));
+        // Never got in (wrong password, changed host key): don't loop.
+        assert!(!should_reconnect(lost, false, Duration::ZERO));
+        // Down for too long: give up.
+        assert!(!should_reconnect(lost, true, Duration::from_secs(31 * 60)));
+    }
+
+    #[test]
+    fn reconnect_backoff() {
+        let d: Vec<u64> = (0..8).map(|i| reconnect_delay(i).as_secs()).collect();
+        assert_eq!(d, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(reconnect_delay(200).as_secs(), 30);
+    }
 
     fn server() -> SshServer {
         SshServer { id: "s1".into(), name: "prod".into(), host: "10.0.0.5".into(), port: 2222, user: "deploy".into(), identity_file: Some("/k/id_ed25519".into()), start_dir: String::new() }
