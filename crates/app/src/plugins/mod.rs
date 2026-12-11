@@ -29,6 +29,7 @@ pub mod detail;
 pub mod google;
 pub mod http;
 pub mod media;
+pub mod orca;
 pub mod panel;
 pub mod passwords;
 pub mod ssh;
@@ -57,6 +58,7 @@ pub const PASSWORDS: &str = "passwords";
 pub const VIDEO_EDITOR: &str = "video-editor";
 pub const BROWSER: &str = "browser";
 pub const DESKTOP: &str = "desktop";
+pub const ORCA: &str = "orca";
 
 /// Built-ins that start switched off (they need permissions and act in other apps).
 const DEFAULT_OFF: &[&str] = &[PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP];
@@ -197,6 +199,7 @@ pub fn builtins() -> Vec<Manifest> {
         clipboard::manifest(),
         two_factor::manifest(),
         passwords::manifest(),
+        orca::manifest(),
         ssh::manifest(),
         ai_usage::manifest(),
         brave_fab::manifest(),
@@ -259,6 +262,7 @@ pub fn about(id: &str) -> &'static str {
         WHATSAPP => whatsapp::ABOUT,
         TWO_FACTOR => two_factor::ABOUT,
         SSH => ssh::ABOUT,
+        ORCA => orca::ABOUT,
         AI_USAGE => ai_usage::ABOUT,
         WEBSITE_BLOCKER => website_blocker::ABOUT,
         CLIPBOARD => clipboard::ABOUT,
@@ -377,7 +381,7 @@ pub fn wanted(id: &str) -> bool {
 }
 
 fn is_builtin(id: &str) -> bool {
-    [MEDIA, WHATSAPP, TWO_FACTOR, SSH, AI_USAGE, WEBSITE_BLOCKER, CLIPBOARD, GOOGLE, HTTP, BRAVE_FAB, PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP].contains(&id)
+    [MEDIA, WHATSAPP, TWO_FACTOR, SSH, AI_USAGE, WEBSITE_BLOCKER, CLIPBOARD, GOOGLE, HTTP, BRAVE_FAB, PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA].contains(&id)
 }
 
 /// Whether the plugin is active right now.

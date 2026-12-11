@@ -46,7 +46,7 @@ pub fn commands() -> Vec<Command> {
 
 fn builtin_commands() -> Vec<Command> {
     let c = |label: &'static str, shortcut, action: Box<dyn Action>| Command { label: label.into(), shortcut, run: Run::Action(action) };
-    vec![
+    let mut v = vec![
         c("File: Go to File…", "⌘P", Box::new(w::ToggleQuickOpen)),
         c("File: Open Project Folder…", "⌘O", Box::new(w::OpenProject)),
         c("File: Add Repository…", "⌘⇧O", Box::new(w::AddRepository)),
@@ -102,7 +102,11 @@ fn builtin_commands() -> Vec<Command> {
         c("Project: Keep Project Open 1 More Hour (emergency)", "", Box::new(w::ExtendProjectHours)),
         c("Developer: Reload Window", "", Box::new(w::ReloadWindow)),
         c("App: Quit", "⌘Q", Box::new(w::Quit)),
-    ]
+    ];
+    if crate::plugins::enabled(crate::plugins::ORCA) {
+        v.push(c("Orca: New Orca Session", "⌘⌥O", Box::new(w::OpenOrca)));
+    }
+    v
 }
 
 pub enum PaletteEvent {

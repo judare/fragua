@@ -20,6 +20,7 @@ crates/app/src/plugins/
   two_factor/         Códigos 2FA (TOTP)
   passwords/          Contraseñas (Keychain + Touch ID, autofill in any app; off by default)
   ssh/                Servidores SSH (client in crates/ssh_remote)
+  orca/               Orca (pestaña Orca ⌘⌥O, worktrees de Orca, panel lateral)
   ai_usage/           Métricas de uso de IA (⌘⇧U)
   website_blocker/    Bloqueo de sitios (adult, gambling, YouTube…: /etc/hosts + Brave)
   browser/            Navegador (WKWebView en tabs del editor; off by default)
@@ -56,6 +57,7 @@ shortcuts, notifications and Dock badge). Their version is the app's: they updat
 | `2fa` | Códigos 2FA | — |
 | `passwords` | Contraseñas (off by default) | Sugerir al enfocar un campo · atajo global ⌘⇧\\ · ofrecer guardar al iniciar sesión |
 | `ssh` | Servidores SSH | — |
+| `orca` | Orca | Abrir por defecto · panel de worktrees |
 | `ai-usage` | Métricas de uso de IA | Botón en la barra lateral |
 | `website-blocker` | Bloqueo de sitios | /etc/hosts · Brave (bloqueados, horarios, sin video) · filtro adulto |
 | `video-editor` | Editor de video (off by default) | Sugerir abrirlo al detectar `video-studio.json` · modelo de Claude (Opus/Sonnet). Modo ⌥⌘V: biblioteca del proyecto, estudio con vista previa nativa, marcas, revisión con IA y render (Chromium CDP + ffmpeg); los envíos a Claude van a una terminal real |
@@ -72,6 +74,9 @@ Switching off:
   `list_servers` / `ssh_exec` tools).
 * **passwords**: the field watcher idles, no bubbles or save prompts, and ⌘⇧\\ is given back
   to the system (within ~2 s). Accounts and Keychain items stay.
+* **orca**: hides the Orca sidebar tab, the "Orca worktrees" panel, its launcher/palette
+  entries and its "+" / context menu items, and stops Orca from being the default project tab
+  (Claude is used again). The ⌘⌥O key stays registered but does nothing until the app restarts.
 * **website-blocker**: switching it (or one of its parts) off takes **24 hours**, like removing
   a site from the list: no impulse unblocking. Switching on is immediate. The lists and
   schedules stay in `settings.toml` (⌘,); project schedules are core and keep working.

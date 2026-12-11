@@ -308,34 +308,40 @@ fn main() {
             },
             Menu {
                 name: "View".into(),
-                items: vec![
-                    MenuItem::action("Toggle Sidebar", workspace::ToggleSidebar),
-                    MenuItem::action("Toggle Terminal", workspace::ToggleTerminalPanel),
-                    MenuItem::action("Toggle Light / Dark Theme", workspace::ToggleTheme),
-                    MenuItem::action("Agent Usage", workspace::ShowUsage),
-                    MenuItem::action("Música, podcasts y videos…", workspace::ToggleMusic),
-                    MenuItem::action("Plugins", workspace::ShowPlugins),
-                    MenuItem::action("Editor de video", workspace::ToggleVideoMode),
-                    MenuItem::action("Cliente HTTP", workspace::OpenHttpClient),
-                    MenuItem::action("Portapapeles", workspace::OpenClipboardHistory),
-                    MenuItem::action("Agenda y correo", workspace::OpenAgenda),
-                    MenuItem::action("Command Palette…", workspace::ToggleCommandPalette),
-                    MenuItem::action("Reload Window", workspace::ReloadWindow),
-                    MenuItem::action("Go to File…", workspace::ToggleQuickOpen),
-                    MenuItem::action("Search in Project", workspace::SearchInProject),
-                    MenuItem::action("Files", workspace::ShowFiles),
-                    MenuItem::action("Git", workspace::ShowGit),
-                    MenuItem::action("Tools", workspace::ShowTools),
-                    MenuItem::separator(),
-                    MenuItem::action("Lint Project (oxlint)", workspace::LintProject),
-                    MenuItem::action("Format File (oxfmt)", workspace::FormatFile),
-                    MenuItem::separator(),
-                    MenuItem::action("New Claude Session", workspace::OpenClaude),
-                    MenuItem::separator(),
-                    MenuItem::action("Bigger", workspace::IncreaseFontSize),
-                    MenuItem::action("Smaller", workspace::DecreaseFontSize),
-                    MenuItem::action("Actual Size", workspace::ResetFontSize),
-                ],
+                items: {
+                    let mut items = vec![
+                        MenuItem::action("Toggle Sidebar", workspace::ToggleSidebar),
+                        MenuItem::action("Toggle Terminal", workspace::ToggleTerminalPanel),
+                        MenuItem::action("Toggle Light / Dark Theme", workspace::ToggleTheme),
+                        MenuItem::action("Agent Usage", workspace::ShowUsage),
+                        MenuItem::action("Música, podcasts y videos…", workspace::ToggleMusic),
+                        MenuItem::action("Plugins", workspace::ShowPlugins),
+                        MenuItem::action("Editor de video", workspace::ToggleVideoMode),
+                        MenuItem::action("Cliente HTTP", workspace::OpenHttpClient),
+                        MenuItem::action("Portapapeles", workspace::OpenClipboardHistory),
+                        MenuItem::action("Agenda y correo", workspace::OpenAgenda),
+                        MenuItem::action("Command Palette…", workspace::ToggleCommandPalette),
+                        MenuItem::action("Reload Window", workspace::ReloadWindow),
+                        MenuItem::action("Go to File…", workspace::ToggleQuickOpen),
+                        MenuItem::action("Search in Project", workspace::SearchInProject),
+                        MenuItem::action("Files", workspace::ShowFiles),
+                        MenuItem::action("Git", workspace::ShowGit),
+                        MenuItem::action("Tools", workspace::ShowTools),
+                        MenuItem::separator(),
+                        MenuItem::action("Lint Project (oxlint)", workspace::LintProject),
+                        MenuItem::action("Format File (oxfmt)", workspace::FormatFile),
+                        MenuItem::separator(),
+                        MenuItem::action("New Claude Session", workspace::OpenClaude),
+                    ];
+                    if plugins::enabled(plugins::ORCA) {
+                        items.push(MenuItem::action("New Orca Session", workspace::OpenOrca));
+                    }
+                    items.push(MenuItem::separator());
+                    items.push(MenuItem::action("Bigger", workspace::IncreaseFontSize));
+                    items.push(MenuItem::action("Smaller", workspace::DecreaseFontSize));
+                    items.push(MenuItem::action("Actual Size", workspace::ResetFontSize));
+                    items
+                },
             },
             Menu {
                 name: "Window".into(),
@@ -496,6 +502,7 @@ fn bind_keys(cx: &mut App) {
         crate::kb("cmd-shift-f", w::SearchInProject, Some("Workspace")),
         crate::kb("cmd-shift-e", w::ShowFiles, Some("Workspace")),
         crate::kb("cmd-shift-c", w::OpenClaude, Some("Workspace")),
+        crate::kb("cmd-alt-o", w::OpenOrca, Some("Workspace")),
         crate::kb("cmd-shift-g", w::ShowGit, Some("Workspace")),
         crate::kb("cmd-shift-l", w::LintProject, Some("Workspace")),
         crate::kb("alt-shift-f", w::FormatFile, Some("Workspace")),

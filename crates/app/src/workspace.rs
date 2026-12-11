@@ -93,6 +93,7 @@ actions!(
         SearchInProject,
         ShowFiles,
         OpenClaude,
+        OpenOrca,
         ShowGit,
         CloseDiff,
         ShowTools,
@@ -228,6 +229,7 @@ enum SidebarMode {
     Servers,
     WhatsApp,
     Claude,
+    Orca,
     Plugins,
 }
 
@@ -248,6 +250,10 @@ pub struct Workspace {
     sidebar_mode: SidebarMode,
     /// Repaints the Claude sessions board every second while it's visible.
     pub(crate) board_tick: Option<Task<()>>,
+    /// Cached Orca worktrees (sidebar "Orca worktrees" mode) and its poll task.
+    pub(crate) orca_rows: Vec<crate::plugins::orca::board::OrcaWorktree>,
+    pub(crate) orca_error: Option<SharedString>,
+    pub(crate) orca_tick: Option<Task<()>>,
     quick_open: Option<(Entity<QuickOpen>, Subscription)>,
     palette: Option<(Entity<crate::command_palette::CommandPalette>, Subscription, Option<FocusHandle>)>,
     /// Agent usage dashboard (full-window overlay) and the focus to restore when it closes.
@@ -424,6 +430,9 @@ impl Workspace {
             sidebar_mode: SidebarMode::Files,
             browser_full: false,
             board_tick: None,
+            orca_rows: Vec::new(),
+            orca_error: None,
+            orca_tick: None,
             quick_open: None,
             palette: None,
             usage: None,
@@ -741,10 +750,14 @@ impl Workspace {
             self.terminals.insert(key.clone(), Tabs::default());
             let saved: Vec<TerminalState> = self.active_project().map(|p| p.terminals.clone()).unwrap_or_default();
             let active = self.active_project().and_then(|p| p.active_terminal).unwrap_or(0);
-            // Default layout: a shell and a Claude tab. Restored Claude tabs relaunch `claude`.
+            // Default layout: a shell and an Orca tab (Claude is no longer auto-opened). Restored
+            // agent tabs relaunch their CLI.
             let default_cwd = self.active_project().and_then(|p| p.default_cwd());
-            let has_shell = saved.iter().any(|t| t.title.is_none());
+            let orca_on = crate::plugins::enabled(crate::plugins::ORCA);
+            let want_orca = orca_on && crate::plugins::setting(crate::plugins::ORCA, "default_tab");
+            let has_shell = saved.iter().any(|t| t.title.is_none() || (t.title.as_deref() == Some("Orca") && !orca_on));
             let has_claude = saved.iter().any(|t| t.title.as_deref() == Some("Claude"));
+            let has_orca = orca_on && saved.iter().any(|t| t.title.as_deref() == Some("Orca"));
             for t in &saved {
                 let cwd = t.cwd.clone().filter(|p| p.is_dir()).or_else(|| default_cwd.clone());
                 self.pending_restore = t.scrollback.as_deref().and_then(|id| std::fs::read_to_string(scrollback_file(id)).ok());
@@ -756,6 +769,8 @@ impl Workspace {
                     self.open_claude_resume(cwd, t.repository.clone(), resume, window, cx);
                 } else if t.title.as_deref() == Some("Codex") {
                     self.open_codex(cwd, t.repository.clone(), window, cx);
+                } else if t.title.as_deref() == Some("Orca") && orca_on {
+                    self.open_orca(cwd, t.repository.clone(), window, cx);
                 } else {
                     self.open_terminal(cwd, t.repository.clone(), window, cx);
                 }
@@ -763,7 +778,11 @@ impl Workspace {
             if !has_shell {
                 self.open_terminal(default_cwd.clone(), None, window, cx);
             }
-            if !has_claude {
+            if want_orca {
+                if !has_orca {
+                    self.open_orca(default_cwd, None, window, cx);
+                }
+            } else if !has_claude {
                 self.open_claude(default_cwd, None, window, cx);
             }
             if let Some(tabs) = self.terminals.get_mut(&key) {
@@ -816,7 +835,7 @@ impl Workspace {
 
     // ---- terminals ----------------------------------------------------------------------
 
-    fn open_terminal(&mut self, cwd: Option<PathBuf>, repository: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_terminal(&mut self, cwd: Option<PathBuf>, repository: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.spawn_terminal(cwd, repository, window, cx);
     }
 
@@ -849,6 +868,25 @@ impl Workspace {
                 t.label = Some("Claude".into());
                 // Typed ahead: the shell reads it once its startup files are loaded.
                 t.send_input(&line);
+                cx.notify();
+            });
+            self.persist(cx);
+        }
+    }
+
+    /// Open a terminal that launches the Orca CLI from the user's login shell. Orca is a GUI
+    /// workspace (not a TUI), so `orca open` launches/attaches the app and the tab keeps a
+    /// shell in the project directory for further `orca` commands (worktree, linear, …).
+    fn open_orca(&mut self, cwd: Option<PathBuf>, repository: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::plugins::enabled(crate::plugins::ORCA) {
+            return;
+        }
+        if let Some(view) = self.spawn_terminal(cwd, repository, window, cx) {
+            view.update(cx, |t, cx| {
+                t.label = Some("Orca".into());
+                // Typed ahead: the shell reads it once its startup files are loaded. Fall back to
+                // the CLI bundled inside Orca.app when the `orca` command is not on PATH.
+                t.send_input("if command -v orca >/dev/null 2>&1; then orca open; else \"/Applications/Orca.app/Contents/Resources/bin/orca\" open; fi\r");
                 cx.notify();
             });
             self.persist(cx);
@@ -1068,6 +1106,7 @@ impl Workspace {
         match action {
             A::Open => self.focus_main(window, cx),
             A::Claude(cwd, repo) => self.open_claude(cwd, repo, window, cx),
+            A::Orca(cwd, repo) => self.open_orca(cwd, repo, window, cx),
             A::Terminal(cwd, repo) => {
                 self.open_terminal(cwd, repo, window, cx);
                 self.persist(cx);
@@ -3547,6 +3586,14 @@ impl Workspace {
                 this.open_codex(Some(cwd), None, w, cx);
             })));
         }
+        if crate::plugins::enabled(crate::plugins::ORCA) {
+            let d_orca = target.clone();
+            list = list.child(item("cm-orca", "icons/orca.svg", "Open Orca Here").on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                this.context_menu = None;
+                let cwd = if d_orca.is_dir() { d_orca.clone() } else { d_orca.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| d_orca.clone()) };
+                this.open_orca(Some(cwd), None, w, cx);
+            })));
+        }
         Some(gpui::deferred(gpui::anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(list)).with_priority(1).into_any_element())
     }
 
@@ -3979,6 +4026,13 @@ impl Workspace {
                     let cwd = this.active_terminal(cx).and_then(|t| t.read(cx).current_cwd()).or_else(|| this.active_project().and_then(|p| p.default_cwd()));
                     this.open_codex(cwd, None, w, cx);
                 })))
+            })
+            .when(crate::plugins::enabled(crate::plugins::ORCA), |l| {
+                l.child(item("nt-orca".into(), svg_icon("icons/orca.svg", 0x5b8def), "Orca".into(), None).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.new_tab_menu = None;
+                    let cwd = this.active_terminal(cx).and_then(|t| t.read(cx).current_cwd()).or_else(|| this.active_project().and_then(|p| p.default_cwd()));
+                    this.open_orca(cwd, None, w, cx);
+                })))
             });
         // Hidden tabs (dev servers, tabs hidden by hand): click to show again.
         let hidden: Vec<Entity<TerminalView>> = self.terminals.get(&self.active_key()).map(|t| t.tabs.iter().filter(|v| v.read(cx).hidden).cloned().collect()).unwrap_or_default();
@@ -4213,9 +4267,10 @@ impl Workspace {
                 .map(|t| {
                     let t = t.read(cx);
                     let is_claude = t.label.as_deref() == Some("Claude");
+                    let agent_title = t.label.clone().filter(|l| l == "Claude" || l == "Orca" || l == "Codex");
                     let session = t.claude_status.as_ref().filter(|s| is_claude && !s.session_id.is_empty());
                     TerminalState {
-                        title: t.label.clone().filter(|l| is_claude || l == "Codex"),
+                        title: agent_title,
                         // Claude resumes by the session's own directory (sessions live per cwd).
                         cwd: session.and_then(|s| s.cwd.clone()).or_else(|| t.current_cwd()),
                         repository: t.repository.clone(),
@@ -4837,7 +4892,18 @@ impl Workspace {
         self.sidebar_visible && self.sidebar_mode == SidebarMode::Claude
     }
 
+    pub(crate) fn orca_board_visible(&self) -> bool {
+        crate::plugins::enabled(crate::plugins::ORCA)
+            && crate::plugins::setting(crate::plugins::ORCA, "board")
+            && self.sidebar_visible
+            && self.sidebar_mode == SidebarMode::Orca
+    }
+
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let orca_board_on = crate::plugins::enabled(crate::plugins::ORCA) && crate::plugins::setting(crate::plugins::ORCA, "board");
+        if self.sidebar_mode == SidebarMode::Orca && !orca_board_on {
+            self.sidebar_mode = SidebarMode::Files;
+        }
         self.deleted_entries = self.git_panel.as_ref().map(|g| g.read(cx).deleted_entries()).unwrap_or_default();
         self.rows = if self.sidebar_mode == SidebarMode::Files { self.build_rows() } else { Rc::new(Vec::new()) };
         if self.locate_pending && self.sidebar_mode == SidebarMode::Files {
@@ -4863,6 +4929,8 @@ impl Workspace {
         let wa_unread = self.whatsapp_panel.as_ref().map(|p| p.read(cx).total_unread()).unwrap_or(0);
         let claude_needs = self.claude_needs_you(window, cx);
         let claude_board = (self.sidebar_mode == SidebarMode::Claude).then(|| self.render_claude_board(window, cx));
+        let orca_unread = self.orca_rows.iter().filter(|w| w.unread).count();
+        let orca_board = (orca_board_on && self.sidebar_mode == SidebarMode::Orca).then(|| self.render_orca_board(cx));
         // The ports list polls only while it's on screen.
         if let Some(pp) = self.ports_panel.clone() {
             let on = self.sidebar_mode == SidebarMode::Servers && self.sidebar_visible;
@@ -5038,6 +5106,12 @@ impl Workspace {
                         this.sidebar_mode = SidebarMode::Claude;
                         cx.notify();
                     })))
+                    .when(orca_board_on, |d| d.child(mode_tab("mode-orca", "icons/orca.svg", "Orca worktrees", self.sidebar_mode == SidebarMode::Orca).when(orca_unread > 0, |d| d.child(
+                        mode_badge(orca_unread, 0x2f5fb3, 0xffffff),
+                    )).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.sidebar_mode = SidebarMode::Orca;
+                        cx.notify();
+                    }))))
                     .child(mode_tab("mode-plugins", "icons/plugin.svg", "Plugins", self.sidebar_mode == SidebarMode::Plugins).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_plugins(cx))))
                     .child(mode_tab("mode-git", "icons/git.svg", "Git", self.sidebar_mode == SidebarMode::Git).when(git_total > 0, |d| d.child(
                         mode_badge(git_total, 0x2f5fb3, 0xffffff),
@@ -5056,6 +5130,7 @@ impl Workspace {
             .when_some(whatsapp_panel, |d, wp| d.child(div().flex_1().min_h_0().child(wp)))
             .when_some(plugins_panel, |d, pp| d.child(div().flex_1().min_h_0().child(pp)))
             .when_some(claude_board, |d, b| d.child(div().flex_1().min_h_0().child(b)))
+            .when_some(orca_board, |d, b| d.child(div().flex_1().min_h_0().child(b)))
             .when(self.sidebar_mode == SidebarMode::Files, |d| d.child(
                 uniform_list(
                     "sidebar-rows",
@@ -5579,6 +5654,8 @@ fn terminal_icon(t: &TerminalView) -> (&'static str, u32) {
     let label = t.label.as_deref().unwrap_or("");
     if label == "Claude" || label.starts_with("Claude · ") {
         ("icons/claude.svg", 0xd97757)
+    } else if label == "Orca" {
+        ("icons/orca.svg", 0x5b8def)
     } else if label == "Codex" {
         (CODEX_ICON, 0)
     } else if label.starts_with("ssh · ") {
@@ -5781,6 +5858,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenClaude, w, cx| {
                 let cwd = this.active_terminal(cx).and_then(|t| t.read(cx).current_cwd()).or_else(|| this.active_project().and_then(|p| p.default_cwd()));
                 this.open_claude(cwd, None, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenOrca, w, cx| {
+                let cwd = this.active_terminal(cx).and_then(|t| t.read(cx).current_cwd()).or_else(|| this.active_project().and_then(|p| p.default_cwd()));
+                this.open_orca(cwd, None, w, cx);
             }))
             .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_all(cx)))
             .on_action(cx.listener(|this, _: &ToggleAutosave, _, cx| {
