@@ -109,6 +109,7 @@ actions!(
         OpenHttpClient,
         OpenClipboardHistory,
         OpenAgenda,
+        OpenDiskSpace,
         NewBrowserTab,
         ImportBraveData,
     ]
@@ -1760,6 +1761,15 @@ impl Workspace {
     pub(crate) fn queue_import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.pending_import.extend(paths);
         cx.notify();
+    }
+
+    /// "Espacio en disco": what fills the disk and what can go, in its own tab.
+    pub(crate) fn open_disk_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_page("disk-space", window, cx, |_, cx| {
+            let view = cx.new(crate::plugins::disk_space::page::DiskSpacePage::new);
+            let focus = view.read(cx).focus.clone();
+            crate::editor_view::Page { key: "disk-space".into(), title: "Espacio en disco".into(), icon: "icons/database.svg", color: theme::INFO, view: view.into(), focus: Some(focus) }
+        });
     }
 
     /// HTTP client tab (turns the plugin on when it's off: it was asked for explicitly).
@@ -5826,6 +5836,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenClipboardHistory, w, cx| this.open_clipboard(w, cx)))
             .on_action(cx.listener(|this, _: &OpenAgenda, w, cx| this.open_agenda(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenDiskSpace, w, cx| this.open_disk_space(w, cx)))
             .on_action(cx.listener(Self::new_browser_tab))
             .on_action(cx.listener(Self::import_brave_data))
             // A click on Fragua's own UI takes the keyboard back from a web page.

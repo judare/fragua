@@ -152,6 +152,16 @@ impl PluginPage {
                 .child(if wanted { "Desactivar" } else { "Activar" })
                 .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.toggle(w, cx))),
         );
+        // Plugins that are a tab of their own get a way in here: there is no menu bar on
+        // Windows / Linux.
+        if active && m.id == super::DISK_SPACE {
+            let ws = self.ws.clone();
+            actions = actions.child(primary_button("pp-open", "Abrir").on_click(move |_, window, cx| {
+                if let Some(ws) = ws.upgrade() {
+                    ws.update(cx, |w, cx| w.open_disk_space(window, cx));
+                }
+            }));
+        }
         if !m.builtin {
             let dir = m.dir.clone();
             actions = actions

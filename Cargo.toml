@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["vendor/gpui"]
-members = ["crates/app", "crates/workspace_state", "crates/terminal_engine", "crates/editor", "crates/project_search", "crates/git_engine", "crates/code_quality", "crates/lsp_client", "crates/claude_ide", "crates/ssh_remote", "crates/whatsapp"]
+members = ["crates/app", "crates/workspace_state", "crates/terminal_engine", "crates/editor", "crates/project_search", "crates/git_engine", "crates/code_quality", "crates/lsp_client", "crates/claude_ide", "crates/ssh_remote", "crates/whatsapp", "crates/disk_space"]
 
 [workspace.package]
 edition = "2024"

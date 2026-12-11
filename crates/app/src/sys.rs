@@ -125,6 +125,116 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     c
 }
 
+// --- Disk helpers for the "Espacio en disco" plugin (drives, free space, Recycle Bin). ---
+
+#[cfg(windows)]
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Mounted volumes worth showing: drive roots `C:\`, `D:\`… on Windows, `/` elsewhere.
+pub fn volumes() -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        (b'A'..=b'Z').map(|l| std::path::PathBuf::from(format!("{}:\\", l as char))).filter(|p| volume_space(p).is_some_and(|(_, t)| t > 0)).collect()
+    }
+    #[cfg(unix)]
+    {
+        vec![std::path::PathBuf::from("/")]
+    }
+}
+
+/// Free and total bytes of the volume holding `path` (`None` if it can't be read).
+pub fn volume_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let p = wide(path.as_os_str());
+        let (mut free, mut total) = (0u64, 0u64);
+        // SAFETY: NUL-terminated path; out pointers valid for the call.
+        let ok = unsafe { GetDiskFreeSpaceExW(p.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+        (ok != 0).then_some((free, total))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: zeroed struct, valid C string.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return None;
+        }
+        Some((s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
+    }
+}
+
+/// Send `path` to the Recycle Bin / Trash (recoverable), rather than deleting it outright.
+pub fn trash(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+        if !path.exists() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} not found", path.display())));
+        }
+        // SHFileOperation wants an absolute path, double-NUL terminated.
+        let abs = std::path::absolute(path)?;
+        let mut from = wide(abs.as_os_str());
+        from.push(0);
+        // SAFETY: struct zero-initialised, pFrom valid for the call.
+        let r = unsafe {
+            let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+            op.wFunc = FO_DELETE as u32;
+            op.pFrom = from.as_ptr();
+            op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+            let r = SHFileOperationW(&mut op);
+            if r == 0 && op.fAnyOperationsAborted != 0 { -1 } else { r }
+        };
+        if r == 0 { Ok(()) } else { Err(std::io::Error::other(format!("Recycle Bin operation failed ({r:#x})"))) }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = if std::path::Path::new("/usr/bin/trash").exists() {
+            std::process::Command::new("/usr/bin/trash").arg(path).output()?
+        } else {
+            let p = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+            std::process::Command::new("/usr/bin/osascript").args(["-e", &format!("tell application \"Finder\" to delete POSIX file \"{p}\"")]).output()?
+        };
+        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let out = std::process::Command::new("gio").arg("trash").arg(path).output()?;
+        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
+    }
+}
+
+/// Empty the Trash / Recycle Bin. On Windows only the bin of the drive holding `drive` (every
+/// drive's when `None`); macOS and Linux have one Trash per user and empty it whole.
+pub fn empty_trash(drive: Option<&std::path::Path>) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND};
+        let root = drive.map(|d| wide(d.as_os_str()));
+        // SAFETY: NUL-terminated path or null (all drives); no owner window.
+        let hr = unsafe { SHEmptyRecycleBinW(std::ptr::null_mut(), root.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()), SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND) };
+        // S_OK, or E_UNEXPECTED when the bin was already empty.
+        if hr == 0 || hr == 0x8000FFFFu32 as i32 { Ok(()) } else { Err(std::io::Error::other(format!("Emptying the Recycle Bin failed ({hr:#x})"))) }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = drive;
+        let out = std::process::Command::new("/usr/bin/osascript").args(["-e", "tell application \"Finder\" to empty trash"]).output()?;
+        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = drive;
+        let out = std::process::Command::new("gio").args(["trash", "--empty"]).output()?;
+        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

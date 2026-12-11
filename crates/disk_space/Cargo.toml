@@ -1,0 +1,10 @@
+[package]
+name = "disk_space"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Disk usage scan, rules for regenerable folders, and the AI advice prompts. UI-agnostic."
+
+[dependencies]
+serde.workspace = true
+serde_json = "=1.0.154"

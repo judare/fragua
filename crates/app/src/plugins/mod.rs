@@ -26,6 +26,7 @@ pub mod browser;
 pub mod clipboard;
 pub mod desktop;
 pub mod detail;
+pub mod disk_space;
 pub mod google;
 pub mod http;
 pub mod media;
@@ -59,9 +60,10 @@ pub const VIDEO_EDITOR: &str = "video-editor";
 pub const BROWSER: &str = "browser";
 pub const DESKTOP: &str = "desktop";
 pub const ORCA: &str = "orca";
+pub const DISK_SPACE: &str = "disk-space";
 
 /// Built-ins that start switched off (they need permissions and act in other apps).
-const DEFAULT_OFF: &[&str] = &[PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA];
+const DEFAULT_OFF: &[&str] = &[PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA, DISK_SPACE];
 
 /// Turning these off only takes effect after this long.
 const OFF_DELAY_SECS: i64 = 24 * 3600;
@@ -207,6 +209,7 @@ pub fn builtins() -> Vec<Manifest> {
         video_editor::manifest(),
         browser::manifest(),
         desktop::manifest(),
+        disk_space::manifest(),
     ];
     all.into_iter().filter(|m| available(&m.id)).collect()
 }
@@ -273,6 +276,7 @@ pub fn about(id: &str) -> &'static str {
         VIDEO_EDITOR => video_editor::ABOUT,
         BROWSER => browser::ABOUT,
         DESKTOP => desktop::ABOUT,
+        DISK_SPACE => disk_space::ABOUT,
         _ => "",
     }
 }
@@ -381,7 +385,7 @@ pub fn wanted(id: &str) -> bool {
 }
 
 fn is_builtin(id: &str) -> bool {
-    [MEDIA, WHATSAPP, TWO_FACTOR, SSH, AI_USAGE, WEBSITE_BLOCKER, CLIPBOARD, GOOGLE, HTTP, BRAVE_FAB, PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA].contains(&id)
+    [MEDIA, WHATSAPP, TWO_FACTOR, SSH, AI_USAGE, WEBSITE_BLOCKER, CLIPBOARD, GOOGLE, HTTP, BRAVE_FAB, PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA, DISK_SPACE].contains(&id)
 }
 
 /// Whether the plugin is active right now.
