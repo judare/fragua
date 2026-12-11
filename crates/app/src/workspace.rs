@@ -644,6 +644,12 @@ impl Workspace {
         self.editors.get(&self.active_key())?.active()
     }
 
+    /// WhatsApp is on screen here: a chat is the selected tab, or the WhatsApp list is the
+    /// sidebar.
+    pub(crate) fn whatsapp_on_screen(&self, cx: &App) -> bool {
+        (self.sidebar_visible && matches!(self.sidebar_mode, SidebarMode::WhatsApp)) || self.active_editor().is_some_and(|e| e.read(cx).chat.is_some())
+    }
+
     fn on_window_activated(&mut self, cx: &mut Context<Self>) {
         // The window that showed SSH password boxes may have closed: this one takes over.
         Self::listen_password_requests(cx);
