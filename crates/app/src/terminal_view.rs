@@ -215,6 +215,10 @@ pub struct Reconnect {
     attempt: u32,
 }
 
+/// What `ssh` prints last when it couldn't log in (`Permission denied (publickey,password).`):
+/// such an exit is not a dropped link.
+const LOGIN_FAILURES: [&str; 3] = ["Permission denied (", "Host key verification failed", "Too many authentication failures"];
+
 #[derive(Clone, Copy)]
 struct GridLayout {
     origin: Point<Pixels>,
@@ -632,10 +636,27 @@ impl TerminalView {
         self.reconnect = Some(Reconnect { server, session, started: std::time::Instant::now(), ever_connected: false, down_since: None, attempt: 0 });
     }
 
+    /// The session's last lines (what `ssh` printed before exiting) say the login failed.
+    fn login_failed(&self) -> bool {
+        let mut snap = Snapshot::default();
+        self.session.snapshot(&mut snap);
+        let bottom = snap.cursor.as_ref().map_or(snap.rows, |c| c.row + 1).min(snap.rows);
+        (0..bottom).rev().map(|r| snap.row_text(r)).filter(|t| !t.trim().is_empty()).take(2).any(|t| LOGIN_FAILURES.iter().any(|m| t.contains(m)))
+    }
+
     /// The session ended: schedule a new connection when the policy says so. False = it's a
     /// normal exit (handled as usual).
     fn schedule_reconnect(&mut self, code: Option<i32>, cx: &mut Context<Self>) -> bool {
+        if self.reconnect.is_none() {
+            return false;
+        }
+        // ssh couldn't log in (wrong or missing password, changed host key): however long the
+        // prompt was up, it never connected; trying again would only fail the same way.
+        let login_failed = self.login_failed();
         let Some(r) = self.reconnect.as_mut() else { return false };
+        if login_failed {
+            return false;
+        }
         let now = std::time::Instant::now();
         if now.duration_since(r.started) >= ssh_remote::CONNECTED_AFTER {
             // It had been up: a fresh outage starts now.

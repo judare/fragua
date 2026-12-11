@@ -62,7 +62,8 @@ pub fn base_options(server: &SshServer, batch: bool) -> Vec<String> {
 /// `ssh` arguments for an interactive login shell in a terminal tab.
 pub fn interactive_args(server: &SshServer) -> Vec<String> {
     let mut v = base_options(server, false);
-    v.extend(["-p".into(), server.port_or_default().to_string(), server.destination()]);
+    // `--`: a destination can never be read as an option.
+    v.extend(["-p".into(), server.port_or_default().to_string(), "--".into(), server.destination()]);
     v
 }
 
@@ -101,7 +102,7 @@ pub fn persistent_shell_args_in(server: &SshServer, session: &str, dir: Option<&
          exec \"${{SHELL:-/bin/sh}}\" -l; fi"
     );
     // sh -c: the user's login shell may not be POSIX (fish), sh always is.
-    v.extend(["-t".into(), "-p".into(), server.port_or_default().to_string(), server.destination(), "sh".into(), "-c".into(), shell_quote(&script)]);
+    v.extend(["-t".into(), "-p".into(), server.port_or_default().to_string(), "--".into(), server.destination(), "sh".into(), "-c".into(), shell_quote(&script)]);
     v
 }
 
@@ -151,7 +152,7 @@ const MAX_OUTPUT: usize = 200_000;
 /// Run `cmd` on the server (`sh -c` on the remote side), capturing output, with a timeout.
 pub fn exec(server: &SshServer, cmd: &str, timeout: Duration) -> Result<ExecOutput> {
     let mut args = base_options(server, true);
-    args.extend(["-p".into(), server.port_or_default().to_string(), "-T".into(), server.destination(), "--".into(), cmd.to_string()]);
+    args.extend(["-p".into(), server.port_or_default().to_string(), "-T".into(), "--".into(), server.destination(), cmd.to_string()]);
     run_with_timeout(os::command("ssh").args(&args), None, timeout)
 }
 
@@ -345,7 +346,7 @@ pub fn check(server: &SshServer) -> Result<()> {
 /// Close the shared master connection (e.g. on project switch).
 pub fn disconnect(server: &SshServer) {
     let mut args = base_options(server, true);
-    args.extend(["-p".into(), server.port_or_default().to_string(), "-O".into(), "exit".into(), server.destination()]);
+    args.extend(["-p".into(), server.port_or_default().to_string(), "-O".into(), "exit".into(), "--".into(), server.destination()]);
     let _ = os::command("ssh").args(&args).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 

@@ -114,6 +114,11 @@ pub(crate) fn servers_mcp_config(project: &workspace_state::Project) -> Option<s
 }
 
 fn main() {
+    // Started by `ssh` as its SSH_ASKPASS helper (see ssh_remote::askpass): print the answer
+    // the running Fragua gives and exit, before any GUI setup.
+    if std::env::var_os(ssh_remote::askpass::TOKEN_ENV).is_some() {
+        std::process::exit(ssh_remote::askpass::client_main());
+    }
     // Windows: the app (and Claude, git, the shells it starts) look for ~ in HOME.
     #[cfg(windows)]
     if std::env::var_os("HOME").is_none()
@@ -254,6 +259,7 @@ fn main() {
         editor_view::bind_keys(cx);
         search_panel::bind_keys(cx);
         quick_open::bind_keys(cx);
+        remote_picker::bind_keys(cx);
         diff_view::bind_keys(cx);
         plugins::browser::page::bind_keys(cx);
         // Fallback when no window handles Quit (e.g. no window open).

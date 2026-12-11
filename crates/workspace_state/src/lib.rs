@@ -147,6 +147,9 @@ pub struct TerminalState {
     /// Claude Code session running in this tab, resumed (`claude --resume`) on restore.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_session: Option<String>,
+    /// Remote project tab: its tmux session on the server, attached again on restore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_session: Option<String>,
 }
 
 impl WorkspaceState {

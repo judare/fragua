@@ -110,7 +110,7 @@ impl Connection {
     pub fn open(server: &SshServer, auth: &Auth) -> std::result::Result<Connection, ConnectError> {
         let mut args: Vec<String> = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec();
         args.extend(base_options(server, matches!(auth, Auth::Batch)));
-        args.extend(["-T".into(), "-p".into(), server.port_or_default().to_string(), server.destination(), "--".into(), "exec sh".into()]);
+        args.extend(["-T".into(), "-p".into(), server.port_or_default().to_string(), "--".into(), server.destination(), "exec sh".into()]);
         let mut cmd = Command::new("ssh");
         cmd.args(&args);
         auth.apply(&mut cmd);

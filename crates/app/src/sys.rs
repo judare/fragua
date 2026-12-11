@@ -173,7 +173,7 @@ pub fn volume_space(path: &std::path::Path) -> Option<(u64, u64)> {
 pub fn trash(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+        use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW};
         if !path.exists() {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} not found", path.display())));
         }
@@ -186,7 +186,9 @@ pub fn trash(path: &std::path::Path) -> std::io::Result<()> {
             let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
             op.wFunc = FO_DELETE as u32;
             op.pFrom = from.as_ptr();
-            op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+            // FOF_WANTNUKEWARNING: when the item can't go to the Recycle Bin (too big, a drive
+            // without one, a network share), Windows asks instead of deleting it for good.
+            op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI) as u16;
             let r = SHFileOperationW(&mut op);
             if r == 0 && op.fAnyOperationsAborted != 0 { -1 } else { r }
         };
@@ -239,10 +241,34 @@ pub fn empty_trash(drive: Option<&std::path::Path>) -> std::io::Result<()> {
 pub fn secret_set(service: &str, account: &str, label: &str, value: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let out = command("/usr/bin/security")
-            .args(["add-generic-password", "-U", "-s", service, "-a", account, "-l", label, "-w", value])
-            .stdin(std::process::Stdio::null())
-            .output()?;
+        use std::io::Write;
+        // The value goes on stdin, never in argv (visible to `ps`): with `-w` last and no
+        // value, `security` reads it twice (entry + confirmation). Its prompt reader keeps
+        // at most 128 bytes and stops at a newline, so refuse what it would cut short.
+        if value.len() > 128 || value.contains(['\n', '\r']) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "secret too long or multi-line for the Keychain prompt"));
+        }
+        use std::os::unix::process::CommandExt;
+        let mut cmd = command("/usr/bin/security");
+        // A new session has no controlling terminal: else (app started from a terminal)
+        // `security` would prompt on /dev/tty instead of reading stdin, and hang.
+        // SAFETY: setsid is async-signal-safe; nothing else runs between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .args(["add-generic-password", "-U", "-s", service, "-a", account, "-l", label, "-w"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(format!("{value}\n{value}\n").as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
         if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
     }
     #[cfg(windows)]

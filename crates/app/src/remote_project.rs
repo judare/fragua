@@ -148,10 +148,27 @@ fn with_requests<R>(f: impl FnOnce(&mut Requests) -> R) -> Option<R> {
     Some(f(r))
 }
 
-/// Servers an ssh needs the password of (the window shows the password box). The first
-/// window takes it.
+/// Servers an ssh needs the password of (the window shows the password box). One window at
+/// a time holds it: the first that asks; it gives it back ([`return_password_requests`]) when
+/// it closes, for the next one.
 pub fn password_requests() -> Option<futures::channel::mpsc::UnboundedReceiver<SshServer>> {
     with_requests(|r| r.1.take()).flatten()
+}
+
+/// Hand the receiver back (its window is gone), with the request that window couldn't show:
+/// the next window that takes it asks for that password.
+pub fn return_password_requests(rx: futures::channel::mpsc::UnboundedReceiver<SshServer>, pending: Option<SshServer>) {
+    with_requests(|r| {
+        if let Some(server) = pending {
+            let _ = r.0.unbounded_send(server);
+        }
+        r.1 = Some(rx);
+    });
+}
+
+/// Ask a window for `server`'s password. False when no window listens (nobody would answer).
+fn request_password(server: &SshServer) -> bool {
+    with_requests(|r| r.1.is_none() && r.0.unbounded_send(server.clone()).is_ok()).unwrap_or(false)
 }
 
 /// How a new `ssh` process to `server` logs in (terminals, the Claude chat): a password prompt
@@ -196,7 +213,10 @@ pub fn auth_for(server: &SshServer, interactive: bool) -> Auth {
         if !retry && declined_since(start.checked_sub(std::time::Duration::from_secs(60)).unwrap_or(start)) {
             return None;
         }
-        with_requests(|r| r.0.unbounded_send(server.clone()));
+        // No window to show the box (all closed): fail now instead of waiting for nobody.
+        if !request_password(&server) {
+            return None;
+        }
         while start.elapsed() < ssh_remote::askpass::PROVIDER_LIFETIME {
             if let Some(pw) = cached_password(&server) {
                 return answer(pw, &mut given);

@@ -202,7 +202,7 @@ impl RemotePicker {
 
     fn set_input(&mut self, text: &str, placeholder: &str, masked: bool, cx: &mut Context<Self>) {
         self.input.update(cx, |i, cx| {
-            i.masked = masked;
+            i.set_masked(masked, cx);
             i.set_placeholder(placeholder.to_string(), cx);
             i.set_text(text, cx);
             i.move_end(cx);

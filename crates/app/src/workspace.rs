@@ -123,6 +123,8 @@ fn clock_now() -> (i64, i64) {
 }
 
 const SCRATCH: &str = "";
+/// A remote folder whose listing failed is tried again after this.
+const REMOTE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// Fragua's Dock strip at the bottom (plugin "Ventana y Dock").
 const DOCK_STRIP_HEIGHT: f32 = 52.;
 const TOP_BAR_HEIGHT: f32 = 38.;
@@ -303,6 +305,9 @@ pub struct Workspace {
     remote_wanted: Vec<PathBuf>,
     remote_loading: std::collections::HashSet<PathBuf>,
     remote_password_for: Option<workspace_state::SshServer>,
+    /// Remote folders whose listing failed: retried after a while (`Some(when)`), or, when
+    /// the server wants a password (`None`), once it is connected again.
+    remote_failed: HashMap<PathBuf, Option<std::time::Instant>>,
     pub(crate) claude_pending: Option<crate::claude_bridge::PendingDiff>,
     pub(crate) claude_sessions: usize,
     /// Chat picked in the WhatsApp panel, opened on the next render (needs the window).
@@ -317,6 +322,8 @@ pub struct Workspace {
     pending_ssh: Option<workspace_state::SshServer>,
     /// Saved output for the next terminal spawned (restoring a project's tabs).
     pending_restore: Option<String>,
+    /// tmux session a restored remote-project tab attaches to again (see `open_ssh_in`).
+    pending_ssh_session: Option<String>,
     /// Repos found by rediscovery, applied to the Git panel when a window is at hand.
     pending_git_repos: Option<Vec<(String, PathBuf)>>,
     /// Launcher action waiting for its project to become active.
@@ -465,6 +472,7 @@ impl Workspace {
             remote_wanted: Vec::new(),
             remote_loading: std::collections::HashSet::new(),
             remote_password_for: None,
+            remote_failed: HashMap::new(),
             claude_pending: None,
             claude_sessions: 0,
             pending_chat: None,
@@ -483,6 +491,7 @@ impl Workspace {
             next_terminal_id: 1,
             pending_ssh: None,
             pending_restore: None,
+            pending_ssh_session: None,
             pending_git_repos: None,
             pending_launch: None,
             tools_panel: None,
@@ -554,6 +563,7 @@ impl Workspace {
             true
         });
         this.ide = crate::claude_bridge::start(window, cx);
+        Self::listen_password_requests(cx);
         this.ensure_project_loaded(window, cx);
         this.sync_ide(cx);
         // Plugin "Ventana y Dock": keep the window on the whole screen (the usable area changes
@@ -635,12 +645,15 @@ impl Workspace {
     }
 
     fn on_window_activated(&mut self, cx: &mut Context<Self>) {
+        // The window that showed SSH password boxes may have closed: this one takes over.
+        Self::listen_password_requests(cx);
         self.rediscover_repositories(cx);
         self.refresh_branches();
         // Re-read expanded folders (no watchers; refresh on focus).
         // Dropping the cache makes the next render re-read only the folders still expanded.
         self.dir_cache.clear();
         self.others_cache.clear();
+        self.remote_failed.clear();
         for tabs in self.editors.values() {
             for e in &tabs.tabs {
                 e.update(cx, |e, cx| e.check_disk(cx));
@@ -699,6 +712,7 @@ impl Workspace {
                     this.remote_loading.remove(&dir);
                     match res {
                         Ok(list) => {
+                            this.remote_failed.remove(&dir);
                             let entries: Vec<DirEntry> = list
                                 .into_iter()
                                 .filter(|e| e.name != ".DS_Store")
@@ -707,8 +721,16 @@ impl Workspace {
                             this.dir_cache.insert(dir, Rc::new(entries));
                         }
                         Err((needs_password, e)) => {
-                            // Cache the empty listing so a dead connection isn't retried each frame.
-                            this.dir_cache.insert(dir, Rc::new(Vec::new()));
+                            // Not cached (it would stay empty for good): retried a bit later,
+                            // or once logged in again, instead of on every frame.
+                            this.remote_failed.insert(dir, (!needs_password).then(std::time::Instant::now));
+                            if !needs_password {
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(REMOTE_RETRY).await;
+                                    let _ = this.update(cx, |_, cx| cx.notify());
+                                })
+                                .detach();
+                            }
                             if needs_password {
                                 if this.remote_picker.is_none() {
                                     this.remote_password_for = Some(server);
@@ -766,6 +788,28 @@ impl Workspace {
         true
     }
 
+    /// Password boxes for `ssh` processes waiting on one (Windows terminals, see
+    /// `remote_project::auth_for`), when no other window shows them already.
+    fn listen_password_requests(cx: &mut Context<Self>) {
+        let Some(mut rx) = crate::remote_project::password_requests() else { return };
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            let mut pending = None;
+            while let Some(server) = rx.next().await {
+                let shown = this.update(cx, |this, cx| {
+                    this.remote_password_for = Some(server.clone());
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    pending = Some(server);
+                    break;
+                }
+            }
+            crate::remote_project::return_password_requests(rx, pending);
+        })
+        .detach();
+    }
+
     /// Ask for a remote project's password (its server wants one and no connection is open),
     /// then list its folders again.
     fn ask_remote_password(&mut self, server: workspace_state::SshServer, window: &mut Window, cx: &mut Context<Self>) {
@@ -783,6 +827,7 @@ impl Workspace {
                     for d in remote {
                         this.dir_cache.remove(&d);
                     }
+                    this.remote_failed.clear();
                     this.focus_main(window, cx);
                 }
                 _ => {
@@ -853,7 +898,8 @@ impl Workspace {
         // Remote project: listed over SSH in the background (started from render, which has
         // a context); empty until it arrives.
         if self.remote_for(dir).is_some() {
-            if !self.remote_loading.contains(dir) && !self.remote_wanted.iter().any(|d| d == dir) {
+            let failed_recently = self.remote_failed.get(dir).is_some_and(|t| t.is_none_or(|t| t.elapsed() < REMOTE_RETRY));
+            if !failed_recently && !self.remote_loading.contains(dir) && !self.remote_wanted.iter().any(|d| d == dir) {
                 self.remote_wanted.push(dir.to_path_buf());
             }
             return Rc::new(Vec::new());
@@ -969,6 +1015,7 @@ impl Workspace {
             for t in &saved {
                 let cwd = t.cwd.clone().filter(|p| p.is_dir()).or_else(|| default_cwd.clone());
                 self.pending_restore = t.scrollback.as_deref().and_then(|id| std::fs::read_to_string(scrollback_file(id)).ok());
+                self.pending_ssh_session = t.ssh_session.clone();
                 if t.title.as_deref() == Some("Claude") {
                     // Resume the conversation it had, if it's still on disk for that directory.
                     let resume = t.claude_session.clone().filter(|id| {
@@ -982,6 +1029,7 @@ impl Workspace {
                 } else {
                     self.open_terminal(cwd, t.repository.clone(), window, cx);
                 }
+                self.pending_ssh_session = None;
             }
             if !has_shell {
                 self.open_terminal(default_cwd.clone(), None, window, cx);
@@ -1197,7 +1245,12 @@ impl Workspace {
     /// itself after a network change. `dir`: start in this folder on the server. `hidden`: see
     /// [`spawn_terminal_with`](Self::spawn_terminal_with).
     fn open_ssh_in(&mut self, server: &workspace_state::SshServer, dir: Option<&str>, hidden: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
-        let session = ssh_remote::session_name(&format!("{}-{}-{}", server.id, std::process::id(), self.next_terminal_id));
+        // Stable for the tab: saved with it and reused on restore, so a restart reattaches to
+        // the same tmux session instead of leaving it behind.
+        let session = self.pending_ssh_session.take().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+            ssh_remote::session_name(&format!("{}-{nanos:x}-{}", server.id, self.next_terminal_id))
+        });
         let args = ssh_remote::persistent_shell_args_in(server, &session, dir);
         let label = server.name.clone();
         self.pending_ssh = Some(server.clone());
@@ -2358,11 +2411,19 @@ impl Workspace {
         let local = path.to_path_buf();
         cx.spawn(async move |this, cx| {
             let (s2, r2) = (server.clone(), remote.clone());
-            let res = cx.background_executor().spawn(async move { ssh_remote::upload(&s2, &local, &r2) }).await;
+            // Over the project's shared connection (works on password servers too, where a
+            // BatchMode sftp couldn't log in).
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let data = std::fs::read(&local).map_err(|e| e.to_string())?;
+                    crate::remote_project::conn(&s2)?.write(&r2, &data).map_err(|e| format!("{e:#}"))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.error = match res {
                     Ok(()) => None,
-                    Err(e) => Some(format!("Upload to {}:{remote} failed: {e:#}", server.name).into()),
+                    Err(e) => Some(format!("Upload to {}:{remote} failed: {e}", server.name).into()),
                 };
                 cx.notify();
             });
@@ -3608,6 +3669,14 @@ impl Workspace {
     fn submit_name(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.name_prompt.as_ref() else { return };
         let invalid = name.is_empty() || name == "." || name == ".." || name.split('/').any(|p| p == "..");
+        // A remote project's tree: done on the server (and mirrored locally).
+        let target = match &prompt.action {
+            NameAction::NewFile(p) | NameAction::NewFolder(p) | NameAction::Rename(p) => p.clone(),
+        };
+        if !invalid && let Some((mirror, root)) = self.remote_for(&target) {
+            self.submit_name_remote(name, mirror, root, window, cx);
+            return;
+        }
         let result: Result<(PathBuf, bool), String> = if invalid {
             Err("Invalid name".into())
         } else {
@@ -3645,19 +3714,7 @@ impl Workspace {
                             Err(format!("“{name}” already exists"))
                         } else {
                             std::fs::rename(old, &new).map_err(|e| e.to_string()).map(|_| {
-                                // Point open editors at the new location.
-                                for tabs in self.editors.values() {
-                                    for e in &tabs.tabs {
-                                        e.update(cx, |e, cx| {
-                                            if let Some(p) = e.doc.path.clone() {
-                                                if let Ok(rest) = p.strip_prefix(old) {
-                                                    e.doc.path = Some(if rest.as_os_str().is_empty() { new.clone() } else { new.join(rest) });
-                                                    cx.notify();
-                                                }
-                                            }
-                                        });
-                                    }
-                                }
+                                Self::retarget_editors(&self.editors, old, &new, cx);
                                 (new, false)
                             })
                         }
@@ -3671,40 +3728,171 @@ impl Workspace {
                     p.error = Some(e.into());
                 }
             }
-            Ok((path, open)) => {
-                self.name_prompt = None;
-                if let Some(parent) = path.parent() {
-                    // Reveal the result: expand every ancestor inside the tree.
-                    let mut dir = Some(parent.to_path_buf());
-                    while let Some(d) = dir {
-                        self.dir_cache.remove(&d);
-                        if self.active_project().is_some_and(|p| p.repositories.iter().any(|r| d.starts_with(&r.path)) || p.root.as_ref().is_some_and(|r| d.starts_with(r))) {
-                            self.expanded.insert(d.clone());
-                        } else {
-                            break;
-                        }
-                        dir = d.parent().map(|p| p.to_path_buf());
+            Ok((path, open)) => self.name_applied(path, open, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Point open editors under `old` at the same files under `new` (a renamed file or folder).
+    fn retarget_editors(editors: &HashMap<String, Tabs<EditorView>>, old: &Path, new: &Path, cx: &mut Context<Self>) {
+        for tabs in editors.values() {
+            for e in &tabs.tabs {
+                e.update(cx, |e, cx| {
+                    if let Some(p) = e.doc.path.clone()
+                        && let Ok(rest) = p.strip_prefix(old)
+                    {
+                        e.doc.path = Some(if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) });
+                        cx.notify();
                     }
-                }
-                self.dir_cache.clear();
-                self.others_cache.clear();
-                if open {
-                    self.open_file(&path, true, window, cx);
-                } else {
-                    self.focus_main(window, cx);
-                }
-                if let Some(gp) = &self.git_panel {
-                    gp.update(cx, |g, cx| g.refresh_all(cx));
-                }
-                self.persist(cx);
+                });
             }
         }
+    }
+
+    /// New file / new folder / rename in a remote project: on the server over the project's
+    /// connection, then the same in the local mirror. A new file is tracked as a remote file,
+    /// so saving it uploads it.
+    fn submit_name_remote(&mut self, name: String, mirror: PathBuf, root: workspace_state::RemoteRoot, window: &mut Window, cx: &mut Context<Self>) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            File,
+            Folder,
+            Rename,
+        }
+        let Some(prompt) = self.name_prompt.as_mut() else { return };
+        let (kind, base) = match &prompt.action {
+            NameAction::NewFile(d) => (Kind::File, d.clone()),
+            NameAction::NewFolder(d) => (Kind::Folder, d.clone()),
+            NameAction::Rename(old) => (Kind::Rename, old.clone()),
+        };
+        if kind == Kind::Rename && name.contains('/') {
+            prompt.error = Some("Name can't contain /".into());
+            cx.notify();
+            return;
+        }
+        let local = if kind == Kind::Rename { base.with_file_name(&name) } else { base.join(&name) };
+        if kind == Kind::Rename && local == base {
+            self.name_applied(local, false, window, cx);
+            return;
+        }
+        let (Some(remote_new), Some(remote_base)) = (crate::remote_project::to_remote(&mirror, &root, &local), crate::remote_project::to_remote(&mirror, &root, &base)) else {
+            prompt.error = Some("Not inside the remote project".into());
+            cx.notify();
+            return;
+        };
+        let blank: Vec<u8> = if kind == Kind::File { crate::office::template(&local).map(|b| b.to_vec()).unwrap_or_default() } else { Vec::new() };
+        let server = root.server.clone();
+        let (l, b, rn) = (local.clone(), base.clone(), remote_new.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let c = crate::remote_project::conn(&server)?;
+                    let e = |e: anyhow::Error| format!("{e:#}");
+                    let q = ssh_remote::shell_quote(&rn);
+                    if c.run(&format!("[ -e {q} ] || [ -L {q} ]")).map_err(e)?.code == 0 {
+                        return Err(format!("“{name}” already exists"));
+                    }
+                    match kind {
+                        Kind::File => {
+                            c.mkdir(&ssh_remote::parent_remote(&rn)).map_err(e)?;
+                            c.create_file(&rn).map_err(e)?;
+                            if !blank.is_empty() {
+                                c.write(&rn, &blank).map_err(e)?;
+                            }
+                            if let Some(parent) = l.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            std::fs::write(&l, &blank).map_err(|e| e.to_string())?;
+                        }
+                        Kind::Folder => {
+                            c.mkdir(&rn).map_err(e)?;
+                            let _ = std::fs::create_dir_all(&l);
+                        }
+                        Kind::Rename => {
+                            c.rename(&remote_base, &rn).map_err(e)?;
+                            // Only what was fetched exists in the mirror.
+                            if b.exists() {
+                                let _ = std::fs::rename(&b, &l);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(()) => {
+                        match kind {
+                            Kind::File => {
+                                this.remote_files.insert(local.clone(), (root.server.clone(), remote_new));
+                            }
+                            Kind::Folder => {}
+                            Kind::Rename => {
+                                // Fetched files under the old name: same files, new paths.
+                                let moved: Vec<PathBuf> = this.remote_files.keys().filter(|p| p.starts_with(&base)).cloned().collect();
+                                for old in moved {
+                                    let rest = old.strip_prefix(&base).unwrap_or(Path::new(""));
+                                    let new = if rest.as_os_str().is_empty() { local.clone() } else { local.join(rest) };
+                                    if let (Some((server, _)), Some(r)) = (this.remote_files.remove(&old), crate::remote_project::to_remote(&mirror, &root, &new)) {
+                                        this.remote_files.insert(new, (server, r));
+                                    }
+                                }
+                                Self::retarget_editors(&this.editors, &base, &local, cx);
+                            }
+                        }
+                        this.name_applied(local, kind == Kind::File, window, cx);
+                    }
+                    Err(e) => {
+                        if let Some(p) = this.name_prompt.as_mut() {
+                            p.error = Some(e.into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A new / renamed entry exists: close the name box, reveal it in the tree, open it if asked.
+    fn name_applied(&mut self, path: PathBuf, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.name_prompt = None;
+        if let Some(parent) = path.parent() {
+            // Reveal the result: expand every ancestor inside the tree.
+            let mut dir = Some(parent.to_path_buf());
+            while let Some(d) = dir {
+                self.dir_cache.remove(&d);
+                if self.active_project().is_some_and(|p| p.repositories.iter().any(|r| d.starts_with(&r.path)) || p.root.as_ref().is_some_and(|r| d.starts_with(r))) {
+                    self.expanded.insert(d.clone());
+                } else {
+                    break;
+                }
+                dir = d.parent().map(|p| p.to_path_buf());
+            }
+        }
+        self.dir_cache.clear();
+        self.others_cache.clear();
+        self.remote_failed.clear();
+        if open {
+            self.open_file(&path, true, window, cx);
+        } else {
+            self.focus_main(window, cx);
+        }
+        if let Some(gp) = &self.git_panel {
+            gp.update(cx, |g, cx| g.refresh_all(cx));
+        }
+        self.persist(cx);
         cx.notify();
     }
 
     fn confirm_trash(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some((mirror, root)) = self.remote_for(&path) {
+            self.confirm_delete_remote(path, name, mirror, root, window, cx);
+            return;
+        }
         let detail = if path.is_dir() { "The folder and everything in it will be moved to the Trash." } else { "The file will be moved to the Trash." };
         let answer = window.prompt(PromptLevel::Warning, &format!("Move “{name}” to the Trash?"), Some(detail), &["Move to Trash", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -3738,6 +3926,54 @@ impl Workspace {
                     }
                     Ok(out) => this.error = Some(format!("Could not move to Trash: {}", String::from_utf8_lossy(&out.stderr).trim()).into()),
                     Err(e) => this.error = Some(format!("Could not move to Trash: {e}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Delete in a remote project: on the server (no Trash there), then from the local mirror.
+    fn confirm_delete_remote(&mut self, path: PathBuf, name: String, mirror: PathBuf, root: workspace_state::RemoteRoot, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(remote) = crate::remote_project::to_remote(&mirror, &root, &path).filter(|_| path != mirror) else { return };
+        let answer = window.prompt(PromptLevel::Warning, &format!("Delete “{name}” from {}?", root.server.name), Some("It is deleted on the server for good (there is no Trash there)."), &["Delete", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let (server, p) = (root.server.clone(), path.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::remote_project::conn(&server)?.remove(&remote).map_err(|e| format!("{e:#}"))?;
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    Ok::<_, String>(())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        this.remote_files.retain(|p, _| !p.starts_with(&path));
+                        let doomed: Vec<Entity<EditorView>> = this
+                            .editors
+                            .values()
+                            .flat_map(|t| t.tabs.iter())
+                            .filter(|e| e.read(cx).path().is_some_and(|p| p.starts_with(&path)))
+                            .cloned()
+                            .collect();
+                        for e in doomed {
+                            this.remove_editor(&e, window, cx);
+                        }
+                        this.dir_cache.clear();
+                        this.others_cache.clear();
+                        this.remote_failed.clear();
+                        this.persist(cx);
+                    }
+                    Err(e) => this.error = Some(format!("Could not delete: {e}").into()),
                 }
                 cx.notify();
             });
@@ -4542,6 +4778,7 @@ impl Workspace {
                         repository: t.repository.clone(),
                         scrollback: Some(t.jt_id.clone()),
                         claude_session: session.map(|s| s.session_id.clone()),
+                        ssh_session: t.reconnect.as_ref().map(|r| r.session.clone()),
                     }
                 })
                 .collect();
@@ -6032,7 +6269,10 @@ impl Render for Workspace {
         if !self.remote_wanted.is_empty() {
             self.load_remote_dirs(cx);
         }
-        if let Some(server) = self.remote_password_for.take() {
+        // Waits while another box (the host picker, an earlier password) is open.
+        if self.remote_picker.is_none()
+            && let Some(server) = self.remote_password_for.take()
+        {
             self.ask_remote_password(server, window, cx);
         }
         if let Some(panel) = self.whatsapp_panel.clone() {
