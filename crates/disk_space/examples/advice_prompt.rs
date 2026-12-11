@@ -6,5 +6,6 @@ use std::sync::atomic::AtomicBool;
 fn main() {
     let path = std::env::args().nth(1).expect("folder");
     let s = disk_space::advice::summarize(std::path::Path::new(&path), &AtomicBool::new(false));
-    print!("{}", disk_space::advice::prompt(&s, if cfg!(windows) { "Windows" } else { "macOS" }, std::time::SystemTime::now()));
+    let home = disk_space::rules::Places::current().home;
+    print!("{}", disk_space::advice::prompt(&s, if cfg!(windows) { "Windows" } else { "macOS" }, &home, std::time::SystemTime::now()));
 }

@@ -1,5 +1,6 @@
 //! Asking Claude from the Disk space page: `claude -p` with a metadata-only prompt
-//! (`disk_space::advice`), no tools and no MCP servers, one turn.
+//! (`disk_space::advice`), one turn, with no tools (`--tools ""`), no MCP servers and no user,
+//! project or local settings (so no hooks run), from an empty folder of its own.
 
 use std::io::Write;
 use std::path::Path;
@@ -21,9 +22,12 @@ fn os_name() -> &'static str {
 /// `prompt` → Claude's answer as text. Blocking (~5–20 s): run it off the main thread.
 fn run(prompt: &str) -> Result<String, String> {
     let claude = crate::moli::claude_bin().ok_or("No encontré `claude` instalado.")?;
+    // An empty working folder: nothing to read there even if a tool slipped through.
+    let cwd = std::env::temp_dir().join(format!("fragua-disk-ask-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd).map_err(|e| format!("No se pudo preparar la consulta: {e}"))?;
     let mut child = crate::sys::command(claude)
-        .args(["-p", "--output-format", "text", "--max-turns", "1", "--strict-mcp-config"])
-        .current_dir(std::env::temp_dir())
+        .args(["-p", "--output-format", "text", "--max-turns", "1", "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--no-session-persistence"])
+        .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -44,6 +48,7 @@ fn run(prompt: &str) -> Result<String, String> {
 /// "Preguntar a Claude" about one folder.
 pub fn ask(path: &Path, cancel: &AtomicBool) -> Result<Advice, String> {
     let summary = advice::summarize(path, cancel);
-    let text = run(&advice::prompt(&summary, os_name(), std::time::SystemTime::now()))?;
+    let home = disk_space::rules::Places::current().home;
+    let text = run(&advice::prompt(&summary, os_name(), &home, std::time::SystemTime::now()))?;
     advice::parse(&text).ok_or_else(|| "Claude no respondió en el formato esperado.".into())
 }

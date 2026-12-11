@@ -172,27 +172,86 @@ fn has_ext(dir: &Path, ext: &str) -> bool {
     std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)))
 }
 
-/// Folder recognised by its name and what sits next to it (inside a project tree).
+/// What the CACHEDIR.TAG spec (<https://bford.info/cachedir/>) puts at the start of the file.
+const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// `dir/CACHEDIR.TAG` exists and starts with the spec's signature (an empty or stray file
+/// named like that doesn't count).
+fn has_cachedir_tag(dir: &Path) -> bool {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(dir.join("CACHEDIR.TAG")) else { return false };
+    let mut head = Vec::with_capacity(CACHEDIR_SIGNATURE.len());
+    f.take(CACHEDIR_SIGNATURE.len() as u64).read_to_end(&mut head).is_ok() && head == CACHEDIR_SIGNATURE
+}
+
+/// Lockfiles of npm, pnpm, Yarn and Bun: a project's own `node_modules` sits next to one; a
+/// global install (`/usr/local/lib/node_modules/npm`, nvm's versions) doesn't.
+const LOCKFILES: [&str; 6] = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"];
+
+/// Folders where version managers, global package installs, editors and the OS keep
+/// installed tools. Nothing under them is a project's build output, even when it looks like
+/// one (`~/.config/yarn/global` has a `package.json` and a `yarn.lock`), so the search never
+/// walks into them and nothing inside is recognised.
+const TOOL_DIRS: [&str; 25] = [
+    ".nvm", ".volta", ".fnm", ".nodenv", ".asdf", ".npm-global", ".npm", ".pnpm-store", ".bun", ".deno", ".yarn", ".config", ".local", ".vscode", ".vscode-insiders",
+    ".vscode-server", ".cursor", ".windsurf", ".cargo", ".rustup", "Library", "AppData", "Application Support", "Applications", "node_modules",
+];
+
+fn eq_name(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// `path` lies inside a [`TOOL_DIRS`] folder (or is under a package's own `node_modules`).
+fn inside_tool_dir(path: &Path) -> bool {
+    path.parent().into_iter().flat_map(Path::components).any(|c| c.as_os_str().to_str().is_some_and(|n| TOOL_DIRS.iter().any(|t| eq_name(n, t))))
+}
+
+/// `dir` holds files tracked by git: a folder named `build`/`bin`/`obj` that is committed
+/// (scripts, checked-in tools) is not build output. A git that can't answer counts as tracked.
+fn git_tracked(dir: &Path) -> bool {
+    let Some(root) = dir.ancestors().skip(1).find(|a| a.join(".git").exists()) else { return false };
+    let Ok(rel) = dir.strip_prefix(root) else { return true };
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(root).args(["ls-files", "-z", "--"]).arg(rel).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => !out.stdout.is_empty(),
+        _ => true,
+    }
+}
+
+/// Folder recognised by its name and what sits next to it (inside a project tree). Reads the
+/// disk (and may run `git ls-files`): call it off the UI thread.
 pub fn classify_dir(path: &Path) -> Option<Kind> {
     let name = path.file_name()?.to_str()?;
     let parent = path.parent()?;
-    if has(path, "CACHEDIR.TAG") {
+    if inside_tool_dir(path) {
+        return None;
+    }
+    if has_cachedir_tag(path) {
         return Some(if name == "target" { Kind::RustTarget } else { Kind::CacheDirTag });
     }
     match name {
         "target" if has(parent, "Cargo.toml") => Some(Kind::RustTarget),
-        "node_modules" if has(parent, "package.json") => Some(Kind::NodeModules),
+        "node_modules" if has(parent, "package.json") && LOCKFILES.iter().any(|f| has(parent, f)) => Some(Kind::NodeModules),
         ".next" | ".nuxt" | ".turbo" | ".parcel-cache" | ".svelte-kit" | ".angular" if has(parent, "package.json") => Some(Kind::JsBuildCache),
         "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox" => Some(Kind::PythonCache),
-        "build" | ".gradle" if ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"].iter().any(|f| has(parent, f)) => Some(Kind::GradleBuild),
-        "bin" | "obj" if has_ext(parent, "csproj") || has_ext(parent, "fsproj") || has_ext(parent, "vbproj") => Some(Kind::DotnetBuild),
+        "build" | ".gradle" if ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"].iter().any(|f| has(parent, f)) => {
+            (name == ".gradle" || !git_tracked(path)).then_some(Kind::GradleBuild)
+        }
+        "bin" | "obj" if (has_ext(parent, "csproj") || has_ext(parent, "fsproj") || has_ext(parent, "vbproj")) && !git_tracked(path) => Some(Kind::DotnetBuild),
         _ => None,
     }
 }
 
 /// Folders never walked into when looking for regenerable folders: version control, the OS's
-/// own trees, other mounted volumes (macOS `/Volumes`) and per-user app data (its caches are
-/// found by location, [`Places::known_folders`]).
+/// own trees, other mounted volumes (macOS `/Volumes`), per-user app data (its caches are
+/// found by location, [`Places::known_folders`]) and [`TOOL_DIRS`].
 pub fn skip_walk(name: &str) -> bool {
     matches!(
         name,
@@ -200,7 +259,18 @@ pub fn skip_walk(name: &str) -> bool {
             | "$RECYCLE.BIN" | "$Recycle.Bin" | "System Volume Information" | "Windows" | "Windows.old" | "$WINDOWS.~BT" | "$Windows.~WS" | "$WinREAgent" | "Recovery" | "PerfLogs"
             | "Program Files" | "Program Files (x86)" | "ProgramData" | "AppData"
             | "Library" | "System" | "private" | "dev" | "proc" | "sys" | "Volumes"
-    )
+    ) || TOOL_DIRS.iter().any(|t| eq_name(name, t))
+}
+
+/// [`skip_walk`] by name, plus the Unix system trees at the top of a drive (`/usr`, `/opt`,
+/// `/bin`, …): they hold global installs (`/usr/local/lib/node_modules`), never projects.
+pub fn skip_walk_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    if skip_walk(name) {
+        return true;
+    }
+    let top = path.parent().is_some_and(|p| p.parent().is_none());
+    top && cfg!(unix) && matches!(name, "usr" | "opt" | "bin" | "sbin" | "etc" | "var" | "nix" | "cores" | "lib" | "lib64" | "boot" | "snap" | "run" | "tmp" | "root")
 }
 
 /// Where the well-known folders live for this user.
@@ -273,7 +343,6 @@ impl Places {
             (h.join(".cargo").join("registry"), Kind::CargoRegistry),
             (h.join(".android").join("avd"), Kind::AndroidAvd),
             (h.join(".cache"), Kind::UserCache),
-            (self.temp.clone(), Kind::TempFolder),
             (sdk.join("system-images"), Kind::AndroidSystemImages),
             (sdk.join(".temp"), Kind::AndroidSdkTemp),
             (sdk.join(".downloadIntermediates"), Kind::AndroidSdkTemp),
@@ -281,6 +350,11 @@ impl Places {
             (l.join("com.spotify.client"), Kind::SpotifyCache),
             (h.join(".Trash"), Kind::RecycleBin),
         ];
+        // macOS and Linux clean their temp folders themselves, and `$TMPDIR` holds live sockets
+        // and locks of running programs that an app can't tell apart: offered on Windows only.
+        if cfg!(windows) {
+            candidates.push((self.temp.clone(), Kind::TempFolder));
+        }
         // Store version of Spotify: Packages/SpotifyAB.SpotifyMusic_<id>/LocalCache.
         for pkg in Self::starting_with(&l.join("Packages"), "SpotifyAB.SpotifyMusic_") {
             candidates.push((pkg.join("LocalCache"), Kind::SpotifyCache));
@@ -322,6 +396,7 @@ mod tests {
         t.dir("rust/target/debug");
         t.dir("plain/target");
         t.file("web/package.json", 1);
+        t.file("web/pnpm-lock.yaml", 1);
         t.dir("web/node_modules/x");
         t.dir("web/.next");
         t.dir("loose/node_modules");
@@ -340,14 +415,67 @@ mod tests {
         t.file("cs/App.csproj", 1);
         t.dir("cs/obj");
         t.dir("py/__pycache__");
-        t.file("tool-cache/CACHEDIR.TAG", 1);
-        t.file("other/target/CACHEDIR.TAG", 1);
+        let tag = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag.\n";
+        t.dir("tool-cache");
+        std::fs::write(t.path().join("tool-cache/CACHEDIR.TAG"), tag).unwrap();
+        t.dir("other/target");
+        std::fs::write(t.path().join("other/target/CACHEDIR.TAG"), tag).unwrap();
+        t.file("fake/CACHEDIR.TAG", 10);
+        t.file("empty/CACHEDIR.TAG", 0);
         assert_eq!(classify_dir(&t.path().join("app/build")), Some(Kind::GradleBuild));
         assert_eq!(classify_dir(&t.path().join("cs/obj")), Some(Kind::DotnetBuild));
         assert_eq!(classify_dir(&t.path().join("py/__pycache__")), Some(Kind::PythonCache));
         assert_eq!(classify_dir(&t.path().join("tool-cache")), Some(Kind::CacheDirTag));
         // Cargo writes CACHEDIR.TAG into target even when it was moved away from Cargo.toml.
         assert_eq!(classify_dir(&t.path().join("other/target")), Some(Kind::RustTarget));
+        assert_eq!(classify_dir(&t.path().join("fake")), None, "a CACHEDIR.TAG without the signature");
+        assert_eq!(classify_dir(&t.path().join("empty")), None);
+    }
+
+    #[test]
+    fn global_node_installs_are_not_projects() {
+        let t = TestDir::new();
+        // A package with its own dependencies, as npm installs itself globally.
+        t.file("lib/node_modules/npm/package.json", 1);
+        t.file("lib/node_modules/npm/package-lock.json", 1);
+        t.dir("lib/node_modules/npm/node_modules/abbrev");
+        // nvm / Yarn global keep a package.json and a lockfile.
+        t.file(".nvm/versions/node/v20/lib/app/package.json", 1);
+        t.file(".nvm/versions/node/v20/lib/app/yarn.lock", 1);
+        t.dir(".nvm/versions/node/v20/lib/app/node_modules");
+        t.file(".config/yarn/global/package.json", 1);
+        t.file(".config/yarn/global/yarn.lock", 1);
+        t.dir(".config/yarn/global/node_modules");
+        // No lockfile: not offered either.
+        t.file("nolock/package.json", 1);
+        t.dir("nolock/node_modules");
+        for p in ["lib/node_modules/npm/node_modules", ".nvm/versions/node/v20/lib/app/node_modules", ".config/yarn/global/node_modules", "nolock/node_modules"] {
+            assert_eq!(classify_dir(&t.path().join(p)), None, "{p}");
+        }
+        assert!(skip_walk(".nvm") && skip_walk(".volta") && skip_walk(".vscode") && skip_walk(".cursor") && skip_walk(".npm-global") && skip_walk("Library"));
+        if cfg!(unix) {
+            assert!(skip_walk_dir(Path::new("/usr")) && skip_walk_dir(Path::new("/opt")));
+            assert!(!skip_walk_dir(Path::new("/Users/ana/work/usr")));
+        }
+    }
+
+    #[test]
+    fn committed_build_folders_are_not_offered() {
+        let git = |dir: &Path, args: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(args).output().is_ok_and(|o| o.status.success());
+        let t = TestDir::new();
+        if !git(t.path(), &["init", "-q"]) {
+            eprintln!("git not available; skipped");
+            return;
+        }
+        t.file("cs/App.csproj", 1);
+        t.file("cs/bin/tool.sh", 1);
+        t.file("cs/obj/x.o", 1);
+        t.file("app/build.gradle", 1);
+        t.file("app/build/script.sh", 1);
+        assert!(git(t.path(), &["add", "cs/bin/tool.sh", "app/build/script.sh"]));
+        assert_eq!(classify_dir(&t.path().join("cs/bin")), None, "tracked bin is not build output");
+        assert_eq!(classify_dir(&t.path().join("app/build")), None);
+        assert_eq!(classify_dir(&t.path().join("cs/obj")), Some(Kind::DotnetBuild));
     }
 
     #[test]

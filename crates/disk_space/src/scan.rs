@@ -197,7 +197,7 @@ pub fn find_in_projects(roots: &[PathBuf], max_depth: usize, cancel: &AtomicBool
                 if entry.bytes > 0 {
                     on_found(Finding { entry, kind });
                 }
-            } else if depth < max_depth && !e.file_name().to_str().is_some_and(rules::skip_walk) {
+            } else if depth < max_depth && !rules::skip_walk_dir(&p) {
                 stack.push((p, depth + 1));
             }
         }
@@ -255,6 +255,7 @@ mod tests {
         t.file("proj/Cargo.toml", 1);
         t.file("proj/target/debug/app.exe", 5000);
         t.file("proj/web/package.json", 1);
+        t.file("proj/web/package-lock.json", 1);
         t.file("proj/web/node_modules/lib/index.js", 3000);
         t.file("proj/web/node_modules/lib/package.json", 1);
         t.file("proj/web/node_modules/lib/node_modules/dep/x.js", 100);

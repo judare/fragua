@@ -95,12 +95,22 @@ fn age(t: Option<SystemTime>, now: SystemTime) -> String {
     }
 }
 
-/// The prompt for `claude -p`. `os` is shown to Claude ("Windows", "macOS", …).
-pub fn prompt(s: &Summary, os: &str, now: SystemTime) -> String {
+/// `path` with the home folder written as `~`, so the user's name doesn't go in the prompt.
+fn tilde(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if !home.as_os_str().is_empty() && rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) if !home.as_os_str().is_empty() => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        _ => path.display().to_string(),
+    }
+}
+
+/// The prompt for `claude -p`. `os` is shown to Claude ("Windows", "macOS", …); paths under
+/// `home` are written from `~`.
+pub fn prompt(s: &Summary, os: &str, home: &Path, now: SystemTime) -> String {
     let mut p = String::new();
     p.push_str("Eres un asistente que ayuda a liberar espacio en disco sin perder nada importante.\n");
     p.push_str(&format!("Sistema operativo: {os}.\n\n"));
-    p.push_str(&format!("Carpeta: {}\n", s.folder.path.display()));
+    p.push_str(&format!("Carpeta: {}\n", tilde(&s.folder.path, home)));
     p.push_str(&format!("Tamaño: {} en {} archivos. Última modificación: {}.\n\n", human_size(s.folder.bytes), s.folder.files, age(s.folder.newest, now)));
     p.push_str("Lo que más ocupa dentro:\n");
     for e in &s.biggest {
@@ -158,7 +168,11 @@ mod tests {
         assert_eq!(s.folder.files, 3);
         assert_eq!(s.biggest[0].name(), "cache");
         assert!(s.extensions.contains(&("txt".to_string(), 2)));
-        let p = prompt(&s, "Windows", SystemTime::now() + Duration::from_secs(3 * 86_400));
+        let p = prompt(&s, "Windows", t.path(), SystemTime::now() + Duration::from_secs(3 * 86_400));
+        assert!(p.contains("Carpeta: ~\n"), "home written as ~");
+        let p2 = prompt(&s, "macOS", t.path().parent().unwrap(), SystemTime::now());
+        assert!(p2.contains(&format!("Carpeta: ~{}{}\n", std::path::MAIN_SEPARATOR, t.path().file_name().unwrap().to_string_lossy())));
+        assert!(!p2.contains(&t.path().parent().unwrap().display().to_string()));
         assert!(p.contains("- cache/"));
         assert!(p.contains("hace 3 días"));
         assert!(p.contains("txt (2)"));

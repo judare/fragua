@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use disk_space::advice::{Advice, Verdict};
 use disk_space::rules::Places;
@@ -24,21 +25,35 @@ const MIN_LISTED: u64 = 1024 * 1024;
 /// How deep the search goes from each drive root (`D:/work/client/app/desktop/src-tauri/target`
 /// is 6 levels down). System folders are skipped and a recognised folder is not walked into.
 const DRIVE_DEPTH: usize = 10;
+/// An armed delete button goes back to normal after this long without the second click.
+const ARMED_FOR: Duration = Duration::from_secs(5);
 
 enum Msg {
     Found(Finding),
     ScanDone,
-    Children(PathBuf, Vec<Entry>, bool),
-    Deleted(PathBuf, u64, Result<u64, String>),
+    /// Children of the explored folder, each with what the rules say it is.
+    Children(PathBuf, Vec<(Entry, Option<Kind>)>, bool),
+    Deleted(Deleted),
     Advice(PathBuf, Result<Advice, String>),
+}
+
+/// What a delete, trash or empty-bin left behind.
+struct Deleted {
+    path: PathBuf,
+    action: Action,
+    /// Bytes that are no longer on disk (0 when moved to the Trash).
+    freed: u64,
+    /// Bytes still at `path` (files in use, or a removal that stopped halfway).
+    remaining: u64,
+    res: Result<u64, String>,
 }
 
 #[derive(Clone)]
 struct Item {
     entry: Entry,
     kind: Option<Kind>,
-    /// First click on "Borrar" arms it; the second one deletes.
-    armed: bool,
+    /// First click on "Borrar" arms it (until [`ARMED_FOR`] passes); the second one deletes.
+    armed: Option<Instant>,
     deleting: bool,
     asking: bool,
     advice: Option<Result<Advice, String>>,
@@ -46,7 +61,7 @@ struct Item {
 
 impl Item {
     fn new(entry: Entry, kind: Option<Kind>) -> Self {
-        Item { entry, kind, armed: false, deleting: false, asking: false, advice: None }
+        Item { entry, kind, armed: None, deleting: false, asking: false, advice: None }
     }
 
     /// What its button does; a folder no rule knows goes to the Trash.
@@ -67,6 +82,8 @@ pub struct DiskSpacePage {
     places: Arc<Places>,
     tx: UnboundedSender<Msg>,
     cancel: Arc<AtomicBool>,
+    /// Stops the measurement of the folder shown in Explorar when another one is picked.
+    explore_cancel: Arc<AtomicBool>,
     volumes: Vec<(PathBuf, u64, u64)>,
     clean: Vec<Item>,
     review: Vec<Item>,
@@ -86,6 +103,7 @@ pub struct DiskSpacePage {
 impl Drop for DiskSpacePage {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.explore_cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -107,6 +125,7 @@ impl DiskSpacePage {
             places,
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
+            explore_cancel: Arc::new(AtomicBool::new(false)),
             volumes: Vec::new(),
             clean: Vec::new(),
             review: Vec::new(),
@@ -150,32 +169,36 @@ impl DiskSpacePage {
                     let old = std::mem::take(&mut self.explore);
                     self.explore = entries
                         .into_iter()
-                        .map(|e| {
+                        .map(|(e, kind)| {
                             // Keep Claude's answers across progress updates.
                             let prev = old.iter().find(|i| i.entry.path == e.path);
-                            let kind = if e.is_dir { disk_space::rules::classify_dir(&e.path) } else { None };
                             Item { advice: prev.and_then(|p| p.advice.clone()), asking: prev.is_some_and(|p| p.asking), ..Item::new(e, kind) }
                         })
                         .collect();
                     self.exploring = !done;
                 }
             }
-            Msg::Deleted(path, bytes, res) => {
-                match res {
-                    Ok(left) => {
-                        for list in [&mut self.clean, &mut self.review, &mut self.explore] {
-                            list.retain(|i| i.entry.path != path);
-                        }
-                        self.freed += bytes;
-                        self.message = Some(if left > 0 { format!("Liberado {} · {left} archivos en uso se quedaron", human_size(bytes)) } else { format!("Liberado {}", human_size(bytes)) });
+            Msg::Deleted(Deleted { path, action, freed, remaining, res }) => {
+                self.freed += freed;
+                // What is left stays listed with its new size; a folder that is gone leaves.
+                if remaining > 0 {
+                    if let Some(i) = self.item_mut(&path) {
+                        i.deleting = false;
+                        i.armed = None;
+                        i.entry.bytes = remaining;
                     }
-                    Err(e) => {
-                        if let Some(i) = self.item_mut(&path) {
-                            i.deleting = false;
-                        }
-                        self.message = Some(format!("No se pudo borrar {}: {e}", path.display()));
+                } else {
+                    for list in [&mut self.clean, &mut self.review, &mut self.explore] {
+                        list.retain(|i| i.entry.path != path);
                     }
                 }
+                self.message = Some(match res {
+                    Ok(_) if action == Action::Trash => format!("Movido a la Papelera: {}", path.display()),
+                    Ok(left) if left > 0 || remaining > 0 => format!("Liberado {} · quedan {} en uso ({left} elementos)", human_size(freed), human_size(remaining)),
+                    Ok(_) => format!("Liberado {}", human_size(freed)),
+                    Err(e) if freed > 0 => format!("Se liberó {} pero no se pudo borrar todo {}: {e}", human_size(freed), path.display()),
+                    Err(e) => format!("No se pudo borrar {}: {e}", path.display()),
+                });
                 self.refresh_volumes();
             }
             Msg::Advice(path, res) => {
@@ -227,19 +250,37 @@ impl DiskSpacePage {
     }
 
     fn explore_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // The previous folder's walk stops (closing the page stops this one, see `Drop`).
+        self.explore_cancel.store(true, Ordering::Relaxed);
+        self.explore_cancel = Arc::new(AtomicBool::new(false));
         self.explore_path = Some(path.clone());
         self.explore.clear();
         self.exploring = true;
-        let (tx, cancel) = (self.tx.clone(), self.cancel.clone());
+        let (tx, cancel) = (self.tx.clone(), self.explore_cancel.clone());
         std::thread::spawn(move || {
-            let mut last = std::time::Instant::now();
+            // Rules read the disk (and may run git): classified here, once per child.
+            let mut kinds: std::collections::HashMap<PathBuf, Option<Kind>> = std::collections::HashMap::new();
+            let mut classify = |entries: &[Entry]| -> Vec<(Entry, Option<Kind>)> {
+                entries
+                    .iter()
+                    .map(|e| {
+                        let kind = *kinds.entry(e.path.clone()).or_insert_with(|| if e.is_dir { disk_space::rules::classify_dir(&e.path) } else { None });
+                        (e.clone(), kind)
+                    })
+                    .collect()
+            };
+            let mut last = Instant::now();
             let all = scan::children(&path, &cancel, |so_far| {
                 // Progress at most every 300 ms: a list repaint per child would flood the UI.
                 if last.elapsed().as_millis() >= 300 {
-                    last = std::time::Instant::now();
-                    let _ = tx.unbounded_send(Msg::Children(path.clone(), so_far.to_vec(), false));
+                    last = Instant::now();
+                    let _ = tx.unbounded_send(Msg::Children(path.clone(), classify(so_far), false));
                 }
             });
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let all = classify(&all);
             let _ = tx.unbounded_send(Msg::Children(path, all, true));
         });
         cx.notify();
@@ -251,19 +292,32 @@ impl DiskSpacePage {
         if item.deleting {
             return;
         }
-        if !item.armed {
-            item.armed = true;
+        if item.armed.is_none_or(|t| t.elapsed() >= ARMED_FOR) {
+            item.armed = Some(Instant::now());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(ARMED_FOR).await;
+                let _ = this.update(cx, |page, cx| {
+                    if let Some(i) = page.item_mut(&path)
+                        && !i.deleting
+                        && i.armed.is_some_and(|t| t.elapsed() >= ARMED_FOR)
+                    {
+                        i.armed = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             cx.notify();
             return;
         }
         if let Some(why) = remove::refuse(&path, &places) {
-            item.armed = false;
+            item.armed = None;
             self.message = Some(why.to_string());
             cx.notify();
             return;
         }
         item.deleting = true;
-        let (bytes, action, tx) = (item.entry.bytes, item.action(), self.tx.clone());
+        let (bytes, action, tx, cancel) = (item.entry.bytes, item.action(), self.tx.clone(), self.cancel.clone());
         std::thread::spawn(move || {
             let res = match action {
                 Action::Delete => remove::delete(&path, &places),
@@ -271,7 +325,10 @@ impl DiskSpacePage {
                 Action::EmptyRecycleBin => crate::sys::empty_trash(path.parent()).map(|_| 0).map_err(|e| e.to_string()),
                 Action::Manual(_) => Err("Esto se hace fuera de Fragua.".into()),
             };
-            let _ = tx.unbounded_send(Msg::Deleted(path, bytes, res));
+            // Measured again: a removal can stop halfway, and files in use stay behind.
+            let remaining = scan::measure(&path, &cancel).bytes;
+            let freed = if action == Action::Trash { 0 } else { bytes.saturating_sub(remaining) };
+            let _ = tx.unbounded_send(Msg::Deleted(Deleted { path, action, freed, remaining, res }));
         });
         cx.notify();
     }
@@ -342,7 +399,7 @@ impl DiskSpacePage {
         let subtitle = if which == List::Explore { item.kind.map(|k| k.label().to_string()).unwrap_or_default() } else { path.display().to_string() };
         let delete_label = if item.deleting {
             "Borrando…".to_string()
-        } else if item.armed {
+        } else if item.armed.is_some() {
             format!("Confirmar ({})", human_size(item.entry.bytes))
         } else {
             match item.action() {
@@ -375,18 +432,18 @@ impl DiskSpacePage {
                         .when(!subtitle.is_empty(), |d| d.child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(subtitle)))
                         .when_some(enter, |d, p| d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.explore_to(p.clone(), cx)))),
                 )
-                .child(button((id_open, ix), "icons/finder.svg", "Abrir").on_click(move |_, _, _| crate::sys::reveal(&p_open)))
-                .when(item.entry.is_dir, |d| d.child(button((id_ask, ix), "icons/claude-spark.svg", if item.asking { "Preguntando…" } else { "Preguntar a Claude" }).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask(p_ask.clone(), cx)))))
-                .when(manual.is_none(), |d| d.child(if item.armed || item.action() != Action::Trash {
-                    primary_button((id_del, ix), delete_label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete(p_del.clone(), cx)))
+                .child(row_button((id_open, ix), id_open, "icons/finder.svg", "Abrir").on_click(move |_, _, _| crate::sys::reveal(&p_open)))
+                .when(item.entry.is_dir, |d| d.child(row_button((id_ask, ix), id_ask, "icons/claude-spark.svg", if item.asking { "Preguntando…" } else { "Preguntar a Claude" }).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask(p_ask.clone(), cx)))))
+                .when(manual.is_none(), |d| d.child(if item.armed.is_some() || item.action() != Action::Trash {
+                    primary_button((id_del, ix), delete_label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete(p_del.clone(), cx))).into_any_element()
                 } else {
-                    button((id_del, ix), "icons/archive.svg", delete_label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete(p_del.clone(), cx)))
+                    row_button((id_del, ix), id_del, "icons/archive.svg", delete_label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete(p_del.clone(), cx))).into_any_element()
                 })),
         );
         if let Some(how) = manual {
             col = col.child(div().pl(px(86.)).text_size(px(11.5)).text_color(theme::rgb(theme::MODIFIED)).child(how));
         } else if which != List::Explore
-            && item.armed
+            && item.armed.is_some()
             && let Some(k) = item.kind
         {
             col = col.child(div().pl(px(86.)).text_size(px(11.5)).text_color(theme::rgb(theme::TEXT_MUTED)).child(format!("{} Vuelve con: {}.", k.reason(), k.regenerate())));
@@ -408,6 +465,12 @@ impl DiskSpacePage {
         }
         d
     }
+}
+
+/// [`button`] inside a wrapper carrying a per-row id (`button` takes a fixed one), so each row's
+/// buttons keep their own click and hover state.
+fn row_button(row_id: (&'static str, usize), id: &'static str, icon: &'static str, label: impl Into<gpui::SharedString>) -> gpui::Stateful<gpui::Div> {
+    div().id(row_id).flex_none().child(button(id, icon, label))
 }
 
 fn advice_block(advice: &Result<Advice, String>) -> gpui::Div {
