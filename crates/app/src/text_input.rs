@@ -16,7 +16,7 @@ use crate::theme;
 
 actions!(
     text_input,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Submit, Cancel, WordLeft, WordRight, DeleteWordLeft]
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Submit, Cancel, WordLeft, WordRight, DeleteWordLeft, SelectWordLeft, SelectWordRight, SelectHome, SelectEnd]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -30,6 +30,14 @@ pub fn bind_keys(cx: &mut App) {
         crate::kb("shift-right", SelectRight, ctx),
         crate::kb("alt-left", WordLeft, ctx),
         crate::kb("alt-right", WordRight, ctx),
+        crate::kb("alt-shift-left", SelectWordLeft, ctx),
+        crate::kb("alt-shift-right", SelectWordRight, ctx),
+        crate::kb("cmd-shift-left", SelectHome, ctx),
+        crate::kb("cmd-shift-right", SelectEnd, ctx),
+        crate::kb("cmd-shift-up", SelectHome, ctx),
+        crate::kb("cmd-shift-down", SelectEnd, ctx),
+        crate::kb("shift-home", SelectHome, ctx),
+        crate::kb("shift-end", SelectEnd, ctx),
         crate::kb("alt-backspace", DeleteWordLeft, ctx),
         crate::kb("cmd-a", SelectAll, ctx),
         crate::kb("cmd-v", Paste, ctx),
@@ -145,31 +153,31 @@ impl TextInput {
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
-        let mut i = self.cursor_offset();
-        let bytes = self.content.as_bytes();
-        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        let i = self.next_boundary(i.saturating_sub(1)).min(i.max(self.cursor_offset()));
-        self.move_to(i, cx);
+        self.move_to(self.word_end(self.cursor_offset()), cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.word_start(self.cursor_offset()), cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.word_end(self.cursor_offset()), cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), cx);
     }
 
     fn word_start(&self, from: usize) -> usize {
-        let bytes = self.content.as_bytes();
-        let mut i = from;
-        while i > 0 && !bytes[i - 1].is_ascii_alphanumeric() {
-            i -= 1;
-        }
-        while i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
-            i -= 1;
-        }
-        while !self.content.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
+        crate::text_area::word_start(&self.content, from)
+    }
+
+    fn word_end(&self, from: usize) -> usize {
+        crate::text_area::word_end(&self.content, from)
     }
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -556,6 +564,10 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::paste))

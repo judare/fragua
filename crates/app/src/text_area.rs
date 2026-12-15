@@ -571,7 +571,7 @@ fn is_word(c: char) -> bool {
 }
 
 /// Start of the word before `from` (skips separators first), Unicode-aware: «canción» is one word.
-fn word_start(s: &str, from: usize) -> usize {
+pub(crate) fn word_start(s: &str, from: usize) -> usize {
     let mut it = s[..from].char_indices().rev().peekable();
     let mut i = from;
     while let Some(&(j, c)) = it.peek() {
@@ -592,7 +592,7 @@ fn word_start(s: &str, from: usize) -> usize {
 }
 
 /// End of the word after `from` (skips separators first), Unicode-aware.
-fn word_end(s: &str, from: usize) -> usize {
+pub(crate) fn word_end(s: &str, from: usize) -> usize {
     let mut it = s[from..].char_indices().map(|(j, c)| (from + j, c)).peekable();
     let mut i = from;
     while let Some(&(j, c)) = it.peek() {
