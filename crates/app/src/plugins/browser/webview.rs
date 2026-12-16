@@ -1054,7 +1054,7 @@ impl WebView {
         }
     }
 
-    /// Sends an editing action (`copy:`, `paste:`, `cut:`, `selectAll:`, `undo:`, `redo:`) to
+    /// Sends an editing action (`copy:`, `paste:`, `selectAll:`, `moveWordLeftAndModifySelection:`…) to
     /// the page.
     pub fn command(&self, selector: &str) {
         unsafe {

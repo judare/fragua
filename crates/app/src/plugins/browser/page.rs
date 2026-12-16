@@ -22,7 +22,7 @@ use crate::theme;
 
 actions!(
     browser,
-    [FocusAddress, Reload, GoBack, GoForward, NewTab, ToggleFullSize, ZoomIn, ZoomOut, ZoomReset, SuggestUp, SuggestDown, CloseFind]
+    [FocusAddress, Reload, GoBack, GoForward, NewTab, ToggleFullSize, ZoomIn, ZoomOut, ZoomReset, SuggestUp, SuggestDown, CloseFind, SelectWordLeft, SelectWordRight, SelectLineStart, SelectLineEnd, SelectParagraphUp, SelectParagraphDown, SelectDocStart, SelectDocEnd]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -38,6 +38,15 @@ pub fn bind_keys(cx: &mut App) {
         crate::kb("cmd-right", GoForward, c),
         crate::kb("cmd-t", NewTab, c),
         crate::kb("cmd-shift-enter", ToggleFullSize, c),
+        // GPUI sees arrow combos first (key equivalents); hand them to the page as native commands.
+        crate::kb("alt-shift-left", SelectWordLeft, c),
+        crate::kb("alt-shift-right", SelectWordRight, c),
+        crate::kb("cmd-shift-left", SelectLineStart, c),
+        crate::kb("cmd-shift-right", SelectLineEnd, c),
+        crate::kb("alt-shift-up", SelectParagraphUp, c),
+        crate::kb("alt-shift-down", SelectParagraphDown, c),
+        crate::kb("cmd-shift-up", SelectDocStart, c),
+        crate::kb("cmd-shift-down", SelectDocEnd, c),
         crate::kb("cmd-=", ZoomIn, c),
         crate::kb("cmd-+", ZoomIn, c),
         crate::kb("cmd--", ZoomOut, c),
@@ -847,6 +856,14 @@ impl Render for BrowserPage {
             .on_action(cx.listener(|this, _: &crate::editor_view::SelectAll, _, _| this.web_command("selectAll:")))
             .on_action(cx.listener(|this, _: &crate::editor_view::Undo, _, _| this.web_command("undo:")))
             .on_action(cx.listener(|this, _: &crate::editor_view::Redo, _, _| this.web_command("redo:")))
+            .on_action(cx.listener(|this, _: &SelectWordLeft, _, _| this.web_command("moveWordLeftAndModifySelection:")))
+            .on_action(cx.listener(|this, _: &SelectWordRight, _, _| this.web_command("moveWordRightAndModifySelection:")))
+            .on_action(cx.listener(|this, _: &SelectLineStart, _, _| this.web_command("moveToLeftEndOfLineAndModifySelection:")))
+            .on_action(cx.listener(|this, _: &SelectLineEnd, _, _| this.web_command("moveToRightEndOfLineAndModifySelection:")))
+            .on_action(cx.listener(|this, _: &SelectParagraphUp, _, _| this.web_command("moveParagraphBackwardAndModifySelection:")))
+            .on_action(cx.listener(|this, _: &SelectParagraphDown, _, _| this.web_command("moveParagraphForwardAndModifySelection:")))
+            .on_action(cx.listener(|this, _: &SelectDocStart, _, _| this.web_command("moveToBeginningOfDocumentAndModifySelection:")))
+            .on_action(cx.listener(|this, _: &SelectDocEnd, _, _| this.web_command("moveToEndOfDocumentAndModifySelection:")))
             .child(toolbar)
             .child(div().h(px(2.)).flex_none().w_full().when_some(progress, |d, p| d.child(div().h_full().w(relative(p as f32)).bg(theme::rgb(theme::ACCENT)))))
             .children(find)
