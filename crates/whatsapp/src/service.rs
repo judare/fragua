@@ -1537,9 +1537,29 @@ async fn deliver(shared: &Shared, chat: &str, msg: wa::Message, local: NewMessag
 }
 
 async fn send_queued(shared: &Shared, client: &Arc<Client>, chat: &str, id: &str, jid: Jid, msg: wa::Message) -> Result<(), String> {
+    use whatsapp_rust::cache::Freshness;
     let id = id.to_string();
     let mid = MessageId::new(&id).map_err(|e| e.to_string())?;
-    let res = client.send(whatsapp_rust::send::SendRequest::new(&jid, msg).with_options(SendOptions::default().with_message_id(mid))).await;
+    let mut res = client.send(whatsapp_rust::send::SendRequest::new(&jid, msg.clone()).with_options(SendOptions::default().with_message_id(mid.clone()))).await;
+    // Groups are sent with cached participants and device lists. When someone joined, left or
+    // changed phones since, the send fails; retry (same id, so it can't arrive twice) asking the
+    // server for fresh metadata and devices.
+    for delay in [300, 1500] {
+        let Err(e) = &res else { break };
+        if !retryable(e) || !is_connected(shared) {
+            break;
+        }
+        log_send_error(shared, chat, &id, &format!("{e} (reintentando)"));
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let opts = SendOptions::default()
+            .with_message_id(mid.clone())
+            .with_group_metadata_freshness(Freshness::Refresh)
+            .with_device_freshness(Freshness::Refresh);
+        res = client.send(whatsapp_rust::send::SendRequest::new(&jid, msg.clone()).with_options(opts)).await;
+    }
+    if let Err(e) = &res {
+        log_send_error(shared, chat, &id, &e.to_string());
+    }
     match res {
         Ok(_) => {
             shared.store.set_status(chat, std::slice::from_ref(&id), MsgStatus::Sent);
@@ -1553,6 +1573,29 @@ async fn send_queued(shared: &Shared, client: &Arc<Client>, chat: &str, id: &str
             Err(e.to_string())
         }
     }
+}
+
+/// Whether a failed send is worth repeating with fresh group metadata and device lists.
+/// Requests the library rejects before sending, and a lost login, are not.
+fn retryable(e: &whatsapp_rust::send::SendError) -> bool {
+    use whatsapp_rust::send::SendError as E;
+    !matches!(e, E::MessageRef(_) | E::InvalidSecret(_) | E::InvalidRequest(_) | E::NotLoggedIn | E::StatusRecipients(_))
+}
+
+/// Failed sends go to `send-errors.log` next to the session: the app has no other log, and
+/// "No se pudo enviar" on screen is gone once the chat is closed.
+fn log_send_error(shared: &Shared, chat: &str, id: &str, error: &str) {
+    use std::io::Write;
+    let path = shared.dir.join("send-errors.log");
+    // Keep it small: start over past 256 KB.
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let kind = if chat.ends_with("@g.us") { "grupo" } else { "chat" };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {kind} {chat} {id}: {error}", now());
+    }
+    log::warn!("whatsapp send {id}: {error}");
 }
 
 async fn send_text(shared: &Shared, chat: &str, text: &str, quote: Option<&str>) -> Result<(), String> {
