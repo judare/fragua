@@ -159,6 +159,46 @@ fn mime_of(path: &Path) -> String {
     .to_string()
 }
 
+/// Warnings and errors from WhatsApp (this crate and the library) go to `whatsapp.log`: the
+/// app has no other log, and without it a stuck connection or a refused send leaves no trace.
+struct FileLog {
+    path: PathBuf,
+    file: Mutex<Option<std::fs::File>>,
+}
+
+impl FileLog {
+    fn install(path: PathBuf) {
+        // Start over past 1 MB.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        if log::set_boxed_logger(Box::new(FileLog { path, file: Mutex::new(file) })).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+    }
+}
+
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn && (m.target().starts_with("whatsapp") || m.target().starts_with("wacore"))
+    }
+    fn log(&self, r: &log::Record) {
+        use std::io::Write;
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let mut f = self.file.lock().unwrap();
+        if f.is_none() {
+            *f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        }
+        if let Some(f) = f.as_mut() {
+            let _ = writeln!(f, "{} {} {}: {}", now(), r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 /// Small JPEG preview + pixel size for an image file.
 fn image_thumb(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let img = image::load_from_memory(bytes).ok()?;
@@ -175,6 +215,7 @@ impl WhatsApp {
         GLOBAL.get_or_init(|| {
             let dir = data_dir();
             let _ = std::fs::create_dir_all(&dir);
+            FileLog::install(dir.join("whatsapp.log"));
             let store = Arc::new(Store::open(&dir.join("cache.db")).expect("whatsapp cache"));
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("whatsapp").enable_all().build().expect("tokio runtime");
             let shared = Arc::new(Shared {
@@ -268,10 +309,12 @@ impl WhatsApp {
     pub fn logout(&self) {
         let shared = self.shared.clone();
         self.rt.spawn(async move {
-            if let Some(c) = shared.client() {
-                let _ = c.logout().await;
+            // A stuck connection (or a session already closed from the phone) must not leave
+            // this hanging: the local session is wiped either way.
+            if let Some(c) = shared.client().filter(|_| is_connected(&shared)) {
+                let _ = tokio::time::timeout(Duration::from_secs(5), c.logout()).await;
             }
-            stop_bot(&shared).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), stop_bot(&shared)).await;
             forget_session(&shared);
             shared.set_status(Status::Idle);
             shared.emit(Update::Chats);
