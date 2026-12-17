@@ -181,11 +181,13 @@ impl FileLog {
 
 impl log::Log for FileLog {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::Level::Warn && (m.target().starts_with("whatsapp") || m.target().starts_with("wacore"))
+        m.level() <= log::Level::Warn
     }
     fn log(&self, r: &log::Record) {
         use std::io::Write;
-        if !self.enabled(r.metadata()) {
+        // By crate, not target: the library logs under its own targets ("AppState", "Client/…").
+        let module = r.module_path().unwrap_or(r.target());
+        if !self.enabled(r.metadata()) || !(module.starts_with("whatsapp") || module.starts_with("wacore")) {
             return;
         }
         let mut f = self.file.lock().unwrap();
@@ -938,8 +940,13 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
             let s = shared.clone();
             tokio::spawn(async move { stop_bot(&s).await });
         }
-        Event::PairSuccess(_) => {
-            shared.store.clear();
+        Event::PairSuccess(p) => {
+            // Only another account's cache goes: the contacts and chats syncing right now belong
+            // to this one (wiping here raced with them and lost saved contact names).
+            let pn = p.id.user.to_string();
+            if shared.store.meta("me_pn").is_some_and(|me| me != pn) {
+                shared.store.clear();
+            }
             shared.store.set_meta("paired", "1");
             shared.set_status(Status::Connecting);
         }
@@ -1162,6 +1169,33 @@ async fn after_connect(shared: &Arc<Shared>, client: &Arc<Client>) {
     refresh_groups(shared, client).await;
     fetch_avatars(shared.clone(), client.clone());
     replay_deleted_chats(shared, client).await;
+    replay_contacts(shared, client).await;
+}
+
+/// Once per link: replay the collection with the names saved in the phone's contacts. On a
+/// fresh link part of it could arrive while `PairSuccess` was still wiping the cache, and those
+/// contacts showed their WhatsApp profile name instead of the one saved on the phone.
+async fn replay_contacts(shared: &Arc<Shared>, client: &Arc<Client>) {
+    const KEY: &str = "contacts_replayed";
+    if shared.store.meta(KEY).is_some() {
+        return;
+    }
+    shared.store.set_meta("contacts_replay_status", "running");
+    match client.resync_app_state_collection(whatsapp_rust::WAPatchName::CriticalUnblockLow).await {
+        Ok(r) if r.all_synced() => {
+            shared.store.set_meta(KEY, "1");
+            shared.store.set_meta("contacts_replay_status", "ok");
+            shared.emit(Update::Chats);
+        }
+        Ok(r) => {
+            log::warn!("whatsapp contacts replay incomplete: {r:?}");
+            shared.store.set_meta("contacts_replay_status", &format!("incomplete: {r:?}"));
+        }
+        Err(e) => {
+            log::warn!("whatsapp contacts replay: {e}");
+            shared.store.set_meta("contacts_replay_status", &format!("error: {e}"));
+        }
+    }
 }
 
 /// Once: replay the collection that holds chat deletions, so chats deleted on the phone that
