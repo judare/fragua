@@ -126,6 +126,8 @@ pub struct WhatsAppPanel {
     asking: bool,
     /// The chat menu is asking to confirm "Eliminar chat".
     confirm_delete: bool,
+    /// "Cerrar sesión" was clicked once: the next click within a few seconds unlinks.
+    confirm_logout: Option<std::time::Instant>,
     _ask_sub: Subscription,
     _listen: Task<()>,
     _reload: Option<Task<()>>,
@@ -241,6 +243,7 @@ impl WhatsAppPanel {
             ask_input,
             asking: false,
             confirm_delete: false,
+            confirm_logout: None,
             _ask_sub: ask_sub,
             _listen: listen,
             _reload: None,
@@ -711,6 +714,45 @@ impl WhatsAppPanel {
             .into_any_element()
     }
 
+    /// Unlinks this Mac from WhatsApp (and wipes the local copy). Two clicks: the first one
+    /// turns it red and asks to confirm; it goes back to normal after a few seconds.
+    fn render_logout_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let armed = self.confirm_logout.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+        div()
+            .id("wa-logout")
+            .h(px(30.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .px(px(if armed { 10. } else { 0. }))
+            .when(!armed, |d| d.w(px(30.)))
+            .rounded(px(15.))
+            .cursor_pointer()
+            .when(armed, |d| d.bg(theme::rgb(theme::DELETED)).text_color(gpui::white()).text_size(px(12.)))
+            .when(!armed, |d| d.hover(|s| s.bg(theme::rgb(theme::HOVER))))
+            .child(wa_ui::icon("icons/logout.svg", 14., if armed { 0xffffff } else { theme::TEXT_MUTED }))
+            .when(armed, |d| d.child("¿Cerrar sesión?"))
+            .when(!armed, |d| d.tooltip(|_, cx| cx.new(|_| crate::git_panel::Tooltip("Cerrar sesión de WhatsApp en este Mac")).into()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if armed {
+                    this.confirm_logout = None;
+                    WhatsApp::global().logout();
+                } else {
+                    this.confirm_logout = Some(std::time::Instant::now());
+                    // Back to the plain icon if it isn't confirmed.
+                    cx.spawn(async move |this, cx| {
+                        Timer::after(Duration::from_secs(4)).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// Offline with a linked session: the cached chats stay usable; what's written is queued.
     fn offline_banner(&self) -> bool {
         !crate::net::online() && !matches!(self.status, Status::Idle | Status::Qr(_) | Status::QrExpired | Status::LoggedOut(_))
@@ -745,6 +787,18 @@ impl WhatsAppPanel {
                 .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::rgb(theme::TEXT)).child(title))
                 .child(div().text_size(px(12.)).text_color(theme::rgb(theme::TEXT_MUTED)).child(body))
         };
+        // A linked session that won't connect: let it be closed from here too.
+        let logout_link = || {
+            div()
+                .id("wa-logout-link")
+                .mt(px(6.))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .text_color(theme::rgb(theme::TEXT_MUTED))
+                .hover(|s| s.text_color(theme::rgb(theme::DELETED)))
+                .child("Cerrar sesión")
+                .on_click(|_: &ClickEvent, _, _| WhatsApp::global().logout())
+        };
         let has_chats = !self.all.is_empty();
         if self.offline_banner() {
             return Some(if has_chats {
@@ -758,7 +812,7 @@ impl WhatsAppPanel {
             Status::Connecting if has_chats => {
                 return Some(banner("Conectando…", theme::TEXT_MUTED).into_any_element());
             }
-            Status::Connecting => card("Conectando…".into(), "Recuperando la sesión de WhatsApp.".into()).into_any_element(),
+            Status::Connecting => card("Conectando…".into(), "Recuperando la sesión de WhatsApp.".into()).child(logout_link()).into_any_element(),
             Status::Starting => card("Generando código…".into(), "".into()).into_any_element(),
             Status::Qr(_) => {
                 let qr = self.qr.clone();
@@ -793,7 +847,7 @@ impl WhatsAppPanel {
             Status::Error(e) if has_chats => {
                 return Some(banner(e, theme::DELETED).child(div().id("wa-retry").cursor_pointer().text_color(theme::rgb(theme::ACCENT)).child("Reintentar").on_click(|_: &ClickEvent, _, _| WhatsApp::global().start())).into_any_element());
             }
-            Status::Error(e) => card("Error".into(), e.clone().into()).child(link_button("Reintentar")).into_any_element(),
+            Status::Error(e) => card("Error".into(), e.clone().into()).child(link_button("Reintentar")).child(logout_link()).into_any_element(),
         };
         let _ = cx;
         Some(el)
@@ -1259,7 +1313,8 @@ impl Render for WhatsAppPanel {
                                             })),
                                     )
                                 }),
-                        ),
+                        )
+                        .child(self.render_logout_button(cx)),
                 )
                 .children(self.render_archive_bar(cx))
                 .when(!self.archived_view, |d| d.child(self.render_chips(cx)))

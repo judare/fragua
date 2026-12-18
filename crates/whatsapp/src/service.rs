@@ -159,6 +159,48 @@ fn mime_of(path: &Path) -> String {
     .to_string()
 }
 
+/// Warnings and errors from WhatsApp (this crate and the library) go to `whatsapp.log`: the
+/// app has no other log, and without it a stuck connection or a refused send leaves no trace.
+struct FileLog {
+    path: PathBuf,
+    file: Mutex<Option<std::fs::File>>,
+}
+
+impl FileLog {
+    fn install(path: PathBuf) {
+        // Start over past 1 MB.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        if log::set_boxed_logger(Box::new(FileLog { path, file: Mutex::new(file) })).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+    }
+}
+
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record) {
+        use std::io::Write;
+        // By crate, not target: the library logs under its own targets ("AppState", "Client/…").
+        let module = r.module_path().unwrap_or(r.target());
+        if !self.enabled(r.metadata()) || !(module.starts_with("whatsapp") || module.starts_with("wacore")) {
+            return;
+        }
+        let mut f = self.file.lock().unwrap();
+        if f.is_none() {
+            *f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        }
+        if let Some(f) = f.as_mut() {
+            let _ = writeln!(f, "{} {} {}: {}", now(), r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 /// Small JPEG preview + pixel size for an image file.
 fn image_thumb(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let img = image::load_from_memory(bytes).ok()?;
@@ -175,6 +217,7 @@ impl WhatsApp {
         GLOBAL.get_or_init(|| {
             let dir = data_dir();
             let _ = std::fs::create_dir_all(&dir);
+            FileLog::install(dir.join("whatsapp.log"));
             let store = Arc::new(Store::open(&dir.join("cache.db")).expect("whatsapp cache"));
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("whatsapp").enable_all().build().expect("tokio runtime");
             let shared = Arc::new(Shared {
@@ -268,10 +311,12 @@ impl WhatsApp {
     pub fn logout(&self) {
         let shared = self.shared.clone();
         self.rt.spawn(async move {
-            if let Some(c) = shared.client() {
-                let _ = c.logout().await;
+            // A stuck connection (or a session already closed from the phone) must not leave
+            // this hanging: the local session is wiped either way.
+            if let Some(c) = shared.client().filter(|_| is_connected(&shared)) {
+                let _ = tokio::time::timeout(Duration::from_secs(5), c.logout()).await;
             }
-            stop_bot(&shared).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), stop_bot(&shared)).await;
             forget_session(&shared);
             shared.set_status(Status::Idle);
             shared.emit(Update::Chats);
@@ -895,8 +940,13 @@ async fn on_event(shared: &Arc<Shared>, event: &Event, client: &Arc<Client>) {
             let s = shared.clone();
             tokio::spawn(async move { stop_bot(&s).await });
         }
-        Event::PairSuccess(_) => {
-            shared.store.clear();
+        Event::PairSuccess(p) => {
+            // Only another account's cache goes: the contacts and chats syncing right now belong
+            // to this one (wiping here raced with them and lost saved contact names).
+            let pn = p.id.user.to_string();
+            if shared.store.meta("me_pn").is_some_and(|me| me != pn) {
+                shared.store.clear();
+            }
             shared.store.set_meta("paired", "1");
             shared.set_status(Status::Connecting);
         }
@@ -1119,6 +1169,33 @@ async fn after_connect(shared: &Arc<Shared>, client: &Arc<Client>) {
     refresh_groups(shared, client).await;
     fetch_avatars(shared.clone(), client.clone());
     replay_deleted_chats(shared, client).await;
+    replay_contacts(shared, client).await;
+}
+
+/// Once per link: replay the collection with the names saved in the phone's contacts. On a
+/// fresh link part of it could arrive while `PairSuccess` was still wiping the cache, and those
+/// contacts showed their WhatsApp profile name instead of the one saved on the phone.
+async fn replay_contacts(shared: &Arc<Shared>, client: &Arc<Client>) {
+    const KEY: &str = "contacts_replayed";
+    if shared.store.meta(KEY).is_some() {
+        return;
+    }
+    shared.store.set_meta("contacts_replay_status", "running");
+    match client.resync_app_state_collection(whatsapp_rust::WAPatchName::CriticalUnblockLow).await {
+        Ok(r) if r.all_synced() => {
+            shared.store.set_meta(KEY, "1");
+            shared.store.set_meta("contacts_replay_status", "ok");
+            shared.emit(Update::Chats);
+        }
+        Ok(r) => {
+            log::warn!("whatsapp contacts replay incomplete: {r:?}");
+            shared.store.set_meta("contacts_replay_status", &format!("incomplete: {r:?}"));
+        }
+        Err(e) => {
+            log::warn!("whatsapp contacts replay: {e}");
+            shared.store.set_meta("contacts_replay_status", &format!("error: {e}"));
+        }
+    }
 }
 
 /// Once: replay the collection that holds chat deletions, so chats deleted on the phone that
@@ -1537,9 +1614,29 @@ async fn deliver(shared: &Shared, chat: &str, msg: wa::Message, local: NewMessag
 }
 
 async fn send_queued(shared: &Shared, client: &Arc<Client>, chat: &str, id: &str, jid: Jid, msg: wa::Message) -> Result<(), String> {
+    use whatsapp_rust::cache::Freshness;
     let id = id.to_string();
     let mid = MessageId::new(&id).map_err(|e| e.to_string())?;
-    let res = client.send(whatsapp_rust::send::SendRequest::new(&jid, msg).with_options(SendOptions::default().with_message_id(mid))).await;
+    let mut res = client.send(whatsapp_rust::send::SendRequest::new(&jid, msg.clone()).with_options(SendOptions::default().with_message_id(mid.clone()))).await;
+    // Groups are sent with cached participants and device lists. When someone joined, left or
+    // changed phones since, the send fails; retry (same id, so it can't arrive twice) asking the
+    // server for fresh metadata and devices.
+    for delay in [300, 1500] {
+        let Err(e) = &res else { break };
+        if !retryable(e) || !is_connected(shared) {
+            break;
+        }
+        log_send_error(shared, chat, &id, &format!("{e} (reintentando)"));
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let opts = SendOptions::default()
+            .with_message_id(mid.clone())
+            .with_group_metadata_freshness(Freshness::Refresh)
+            .with_device_freshness(Freshness::Refresh);
+        res = client.send(whatsapp_rust::send::SendRequest::new(&jid, msg.clone()).with_options(opts)).await;
+    }
+    if let Err(e) = &res {
+        log_send_error(shared, chat, &id, &e.to_string());
+    }
     match res {
         Ok(_) => {
             shared.store.set_status(chat, std::slice::from_ref(&id), MsgStatus::Sent);
@@ -1553,6 +1650,29 @@ async fn send_queued(shared: &Shared, client: &Arc<Client>, chat: &str, id: &str
             Err(e.to_string())
         }
     }
+}
+
+/// Whether a failed send is worth repeating with fresh group metadata and device lists.
+/// Requests the library rejects before sending, and a lost login, are not.
+fn retryable(e: &whatsapp_rust::send::SendError) -> bool {
+    use whatsapp_rust::send::SendError as E;
+    !matches!(e, E::MessageRef(_) | E::InvalidSecret(_) | E::InvalidRequest(_) | E::NotLoggedIn | E::StatusRecipients(_))
+}
+
+/// Failed sends go to `send-errors.log` next to the session: the app has no other log, and
+/// "No se pudo enviar" on screen is gone once the chat is closed.
+fn log_send_error(shared: &Shared, chat: &str, id: &str, error: &str) {
+    use std::io::Write;
+    let path = shared.dir.join("send-errors.log");
+    // Keep it small: start over past 256 KB.
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let kind = if chat.ends_with("@g.us") { "grupo" } else { "chat" };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {kind} {chat} {id}: {error}", now());
+    }
+    log::warn!("whatsapp send {id}: {error}");
 }
 
 async fn send_text(shared: &Shared, chat: &str, text: &str, quote: Option<&str>) -> Result<(), String> {
