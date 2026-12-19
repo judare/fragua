@@ -1,8 +1,8 @@
 //! MCP servers under the Claude sessions board: what Claude Code loads here, a switch per
-//! server (off = denied in sessions started in Fragua), delete (`claude mcp remove`) and
-//! install (`claude mcp add`, from a URL, a command or a pasted `claude mcp add …`).
-//! Each server can be reached directly by Claude or through Fragua (`mcp_proxy`), and then
-//! connected per project, each project with its own account.
+//! server (off = denied in sessions started in Fragua), delete (`claude mcp remove`), install
+//! (`claude mcp add`, from a URL, a command or a pasted `claude mcp add …`), global ↔ project
+//! scope, and sign-in through Claude (`/mcp`). Each row shows the site's favicon; servers that
+//! aren't connected (off, failing or waiting for a login) go in a collapsed "Inactivos" group.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -11,7 +11,6 @@ use gpui::{ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight, Pro
 
 use crate::claude_tools::{self, McpScope, McpServer};
 use crate::git_panel::icon_action;
-use crate::mcp_proxy::{self, Health, Route};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
@@ -35,16 +34,17 @@ pub struct McpPanel {
     form: Option<AddForm>,
     busy: Option<String>,
     message: Option<(String, bool)>,
-    /// Active project (id, name): where "Vía Fragua" connections are made.
-    project: Option<(String, String)>,
-    /// Servers routed through Fragua.
-    routes: Vec<Route>,
-    /// Health of the routed servers in the active project, by server name.
-    health: HashMap<String, Health>,
-    /// A sign-in is waiting for the browser (can be cancelled).
-    logging_in: bool,
-    /// Server whose row shows the busy line and the message (a connect started there).
+    /// Server whose row shows the busy line and the message (an action started there).
     message_for: Option<String>,
+    /// Favicon per site domain: `None` once looked for and not found (or still fetching).
+    icons: HashMap<String, Option<PathBuf>>,
+    /// The "Inactivos" group is expanded.
+    show_inactive: bool,
+}
+
+/// Connected and switched on (unknown health counts as active until `claude mcp list` says).
+fn is_active(s: &McpServer, off: &BTreeSet<String>) -> bool {
+    !off.contains(&s.id()) && s.status.as_deref().is_none_or(|st| st.contains("Connected") || st.starts_with('✔'))
 }
 
 impl McpPanel {
@@ -60,22 +60,21 @@ impl McpPanel {
             form: None,
             busy: None,
             message: None,
-            project: None,
-            routes: Vec::new(),
-            health: HashMap::new(),
-            logging_in: false,
             message_for: None,
+            icons: HashMap::new(),
+            show_inactive: false,
         }
     }
 
     /// Cheap when the repos didn't change (the board repaints every second).
-    pub fn set_repos(&mut self, repos: Vec<PathBuf>, project: Option<(String, String)>, cx: &mut Context<Self>) {
-        if repos != self.repos || project != self.project || !self.loaded {
+    pub fn set_repos(&mut self, repos: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if repos != self.repos || !self.loaded {
             self.repos = repos;
-            self.project = project;
-            self.health.clear();
             self.loaded = true;
+            // Last known state at once; `check` updates it.
+            self.cli = claude_tools::cached_cli_servers(self.repos.first().map(PathBuf::as_path));
             self.refresh();
+            self.load_icons(cx);
             self.check(cx);
         }
     }
@@ -87,24 +86,25 @@ impl McpPanel {
         }
         self.checking = true;
         let cwd = self.repos.first().cloned();
-        let pid = self.project.as_ref().map(|p| p.0.clone());
-        let routes = mcp_proxy::routes();
         cx.spawn(async move |this, cx| {
-            let (cli, health) = cx
+            let cli = cx
                 .background_executor()
                 .spawn(async move {
-                    let health: HashMap<String, Health> = match &pid {
-                        Some(pid) => routes.iter().filter(|r| r.projects.contains(pid)).map(|r| (r.name.clone(), mcp_proxy::probe(r, pid))).collect(),
-                        None => HashMap::new(),
-                    };
-                    (claude_tools::cli_servers(cwd.as_deref()), health)
+                    let cli = claude_tools::cli_servers(cwd.as_deref());
+                    // An empty result is a failed run (`claude` missing, timeout): keep the old one.
+                    if !cli.is_empty() {
+                        claude_tools::save_cli_servers(cwd.as_deref(), &cli);
+                    }
+                    cli
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.checking = false;
-                this.cli = cli;
-                this.health = health;
+                if !cli.is_empty() {
+                    this.cli = cli;
+                }
                 this.refresh();
+                this.load_icons(cx);
                 cx.notify();
             });
         })
@@ -119,21 +119,36 @@ impl McpPanel {
         }
         let extra: Vec<McpServer> = self.cli.iter().filter(|c| !servers.iter().any(|s| s.name == c.name)).cloned().collect();
         servers.extend(extra);
-        // Routed servers stay listed even if their original was removed.
-        self.routes = mcp_proxy::routes();
-        for r in &self.routes {
-            if !servers.iter().any(|s| s.name == r.name) {
-                let target = match &r.target {
-                    mcp_proxy::Target::Http { url, .. } => url.clone(),
-                    mcp_proxy::Target::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
-                };
-                servers.push(McpServer { name: r.name.clone(), scope: McpScope::Other, repo: None, target, status: None });
-            }
-        }
         self.servers = servers;
         self.off = claude_tools::disabled();
         if self.open.is_some_and(|i| i >= self.servers.len()) {
             self.open = None;
+        }
+    }
+
+    /// Favicons of the servers' sites: the saved one, else fetched once in the background.
+    fn load_icons(&mut self, cx: &mut Context<Self>) {
+        for s in &self.servers {
+            let Some(domain) = site_domain(&s.target) else { continue };
+            if self.icons.contains_key(&domain) {
+                continue;
+            }
+            if let Some(p) = crate::plugins::browser::favicon::cached(&domain) {
+                self.icons.insert(domain, Some(p));
+                continue;
+            }
+            self.icons.insert(domain.clone(), None);
+            cx.spawn(async move |this, cx| {
+                let d = domain.clone();
+                let got = cx.background_executor().spawn(async move { fetch_icon(&d) }).await;
+                if got.is_some() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.icons.insert(domain, got);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
     }
 
@@ -186,7 +201,6 @@ impl McpPanel {
             let result = cx.background_executor().spawn(async move { job() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
-                this.logging_in = false;
                 let ok = result.is_ok();
                 this.message = Some(match result {
                     Ok(m) => (m, false),
@@ -212,71 +226,6 @@ impl McpPanel {
         self.run(format!("Moviendo {name}…"), cx, move || {
             claude_tools::move_mcp(&s, to_global, repo.as_deref()).map(|()| format!("{name} ahora es {}.", if to_global { "global" } else { "de este proyecto" }))
         });
-    }
-
-    fn route_of(&self, name: &str) -> Option<&Route> {
-        self.routes.iter().find(|r| r.name == name)
-    }
-
-    /// Directo (Claude connects) or Vía Fragua (Claude asks Fragua, Fragua connects).
-    fn set_via_fragua(&mut self, ix: usize, via: bool, cx: &mut Context<Self>) {
-        let Some(s) = self.servers.get(ix).cloned() else { return };
-        self.message_for = Some(s.name.clone());
-        let target = if via {
-            match mcp_proxy::target_for(&s) {
-                Some(t) => Some(t),
-                None => {
-                    self.message = Some((format!("{}: Fragua no puede conectarse a este servidor (SSE o plugin)", s.name), true));
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        self.message = Some(match mcp_proxy::set_route(&s.name, target) {
-            Ok(Some(r)) => (format!("{} pasa por Fragua como {}. Conéctalo en cada proyecto que lo use.", s.name, r.server_key()), false),
-            Ok(None) => (format!("{} vuelve a conectarse directo desde Claude.", s.name), false),
-            Err(e) => (format!("{}: {e}", s.name), true),
-        });
-        self.refresh();
-        self.check(cx);
-        cx.notify();
-    }
-
-    /// Turn a routed server on in the active project, signing in (in the browser) when it
-    /// needs it. `fresh` signs in again from scratch (another account).
-    fn connect(&mut self, name: String, fresh: bool, cx: &mut Context<Self>) {
-        let (Some(route), Some((pid, pname))) = (self.route_of(&name).cloned(), self.project.clone()) else { return };
-        self.logging_in = true;
-        self.message_for = Some(name.clone());
-        let shown = name.strip_prefix("claude.ai ").unwrap_or(&name).to_string();
-        self.run(format!("Conectando {shown} en {pname}… (termina el login en el navegador)"), cx, move || {
-            let account = mcp_proxy::account(&pid, &route.alias);
-            if fresh {
-                mcp_proxy::oauth::forget(&account);
-            }
-            if let mcp_proxy::Target::Http { url, headers } = &route.target
-                && mcp_proxy::probe(&route, &pid) != Health::Ok
-            {
-                mcp_proxy::oauth::login(&account, url, headers)?;
-            }
-            mcp_proxy::set_in_project(&route.name, &pid, true)?;
-            Ok(format!("{shown} conectado en {pname}. Aplica a las sesiones de Claude que abras desde ahora."))
-        });
-    }
-
-    fn disconnect(&mut self, name: String, cx: &mut Context<Self>) {
-        let Some((pid, pname)) = self.project.clone() else { return };
-        let shown = name.strip_prefix("claude.ai ").unwrap_or(&name).to_string();
-        self.message_for = Some(name.clone());
-        self.message = Some(match mcp_proxy::set_in_project(&name, &pid, false) {
-            Ok(()) => (format!("{shown} quitado de {pname} (y su sesión cerrada)."), false),
-            Err(e) => (e.to_string(), true),
-        });
-        self.health.remove(&name);
-        self.refresh();
-        cx.notify();
     }
 
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,6 +343,142 @@ impl McpPanel {
                 .into_any_element(),
         )
     }
+
+    /// Scope (global / this project), sign-in through Claude, and this row's feedback.
+    fn render_actions(&self, ix: usize, s: &McpServer, cx: &mut Context<Self>) -> gpui::Div {
+        let faint = |t: &'static str| div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(t);
+        let mut col = div().flex().flex_col().gap(px(4.)).py(px(4.));
+        if matches!(s.scope, McpScope::User | McpScope::Local) {
+            let global = s.scope == McpScope::User;
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(faint("Alcance").mr(px(2.)))
+                    .child(chip(("mcp-global", ix), "Global", global).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if !global && this.busy.is_none() {
+                            this.move_scope(ix, true, cx);
+                        }
+                    })))
+                    .child(chip(("mcp-local", ix), "Este proyecto", !global).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if global && this.busy.is_none() {
+                            this.move_scope(ix, false, cx);
+                        }
+                    }))),
+            );
+        }
+        // Asking for a login: Claude Code signs it in (its /mcp menu).
+        if s.status.as_deref().is_some_and(|st| st.contains("auth")) && s.scope != McpScope::Account {
+            let cwd = s.repo.clone().or_else(|| self.repos.first().cloned());
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(chip(("mcp-claude-login", ix), "Conectar en Claude", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(McpPanelEvent::SignInWithClaude { cwd: cwd.clone() });
+                    })))
+                    .child(faint("Abre Claude en /mcp: elige el servidor → Authenticate.")),
+            );
+        }
+        if self.message_for.as_deref() == Some(s.name.as_str()) {
+            if let Some(b) = &self.busy {
+                col = col.child(div().text_size(px(11.)).text_color(theme::rgb(theme::TEXT_MUTED)).child(SharedString::from(b.clone())));
+            }
+            if let Some((m, err)) = self.message.clone() {
+                col = col.child(note(m, err));
+            }
+        }
+        col
+    }
+
+    fn render_server(&self, ix: usize, s: &McpServer, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let on = !self.off.contains(&s.id());
+        let open = self.open == Some(ix);
+        let needs_auth = s.status.as_deref().is_some_and(|st| st.contains("auth"));
+        let failed = s.status.as_deref().is_some_and(|st| st.contains("Failed") || st.starts_with('✗'));
+        let dot = if !on { 0x5c6370 } else if failed { 0xe06c75 } else if needs_auth { 0xe5c07b } else { 0x98c379 };
+        let removable = s.scope.removable();
+        let shown = s.name.strip_prefix("claude.ai ").unwrap_or(&s.name).to_string();
+        let icon: gpui::AnyElement = match site_domain(&s.target).and_then(|d| self.icons.get(&d).cloned().flatten()) {
+            Some(p) => gpui::img(p).size(px(14.)).flex_none().rounded(px(3.)).when(!on, |d| d.opacity(0.5)).into_any_element(),
+            None => {
+                let path = if site_domain(&s.target).is_some() { "icons/globe.svg" } else { "icons/terminal.svg" };
+                gpui::svg().path(path).size(px(14.)).flex_none().text_color(theme::rgb(theme::TEXT_FAINT)).into_any_element()
+            }
+        };
+        let row = div()
+            .id(("mcp-row", ix))
+            .group("mcp-row")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .h(px(28.))
+            .cursor_pointer()
+            .hover(|st| st.bg(theme::rgb(theme::HOVER)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.open = if this.open == Some(ix) { None } else { Some(ix) };
+                cx.notify();
+            }))
+            .child(div().size(px(7.)).flex_none().rounded_full().bg(theme::rgb(dot)))
+            .child(icon)
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(theme::rgb(if on { theme::TEXT } else { theme::TEXT_FAINT })).child(shown))
+            .child(div().flex_none().text_size(px(10.5)).text_color(theme::rgb(if needs_auth && on { 0xe5c07b } else { theme::TEXT_FAINT })).child(if needs_auth { "requiere login" } else { s.scope.label() }))
+            .when(removable, |d| {
+                d.child(
+                    div()
+                        .id(("mcp-del", ix))
+                        .flex_none()
+                        .invisible()
+                        .group_hover("mcp-row", |st| st.visible())
+                        .p(px(2.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(theme::rgb(theme::SELECTED)))
+                        .tooltip(|_, cx| cx.new(|_| crate::git_panel::Tooltip("Eliminar")).into())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.confirm_remove(ix, window, cx);
+                        }))
+                        .child(gpui::svg().path("icons/trash.svg").size(px(12.)).text_color(theme::rgb(theme::TEXT_MUTED))),
+                )
+            })
+            .child(
+                div()
+                    .id(("mcp-sw", ix))
+                    .cursor_pointer()
+                    .child(crate::tools_panel::switch(on))
+                    .tooltip(move |_, cx| cx.new(|_| crate::git_panel::Tooltip(if on { "Apagar para nuevas sesiones" } else { "Encender" })).into())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle(ix, cx);
+                    })),
+            );
+        if !open {
+            return row.into_any_element();
+        }
+        let faint = |t: String| div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(t);
+        let mut body = div().flex().flex_col().gap(px(2.)).pl(px(51.)).pr(px(12.)).pb(px(6.));
+        body = body.child(div().text_size(px(11.)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_MUTED)).child(s.target.clone()));
+        if let Some(st) = &s.status {
+            body = body.child(faint(st.clone()));
+        }
+        if s.scope == McpScope::Account {
+            body = body.child(faint("Conector de claude.ai: se conecta o quita en claude.ai → Settings → Connectors.".into()));
+        }
+        body = body.child(self.render_actions(ix, s, cx));
+        if let Some(r) = &s.repo {
+            body = body.child(faint(r.display().to_string()));
+        }
+        body = body.child(div().text_size(px(10.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_FAINT)).child(format!("{}__*", claude_tools::mcp_prefix(&s.name))));
+        div().flex().flex_col().child(row).child(body).into_any_element()
+    }
 }
 
 /// An error or confirmation line.
@@ -424,146 +509,84 @@ fn chip(id: impl Into<gpui::ElementId>, label: &'static str, active: bool) -> gp
         .child(label)
 }
 
-impl McpPanel {
-    /// The busy line and the message of an action started in this server's row.
-    fn row_feedback(&self, mut col: gpui::Div, name: &str) -> gpui::Div {
-        if self.message_for.as_deref() != Some(name) {
-            return col;
-        }
-        if let Some(b) = &self.busy {
-            col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().flex_1().text_size(px(11.)).text_color(theme::rgb(theme::TEXT_MUTED)).child(SharedString::from(b.clone())))
-                    .when(self.logging_in, |d| d.child(chip("mcp-cancel-row", "Cancelar", false).on_click(|_: &ClickEvent, _, _| mcp_proxy::oauth::cancel_login()))),
-            );
-        }
-        if let Some((m, err)) = self.message.clone() {
-            col = col.child(note(m, err));
-        }
-        col
+/// The site behind an HTTP server: `https://mcp.facebook.com/ads` → `facebook.com`
+/// (`x.co.uk` style domains keep three labels). `None` for stdio servers.
+fn site_domain(target: &str) -> Option<String> {
+    let rest = target.strip_prefix("https://").or_else(|| target.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.split(':').next()?.to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() || host == "localhost" {
+        return None;
     }
+    let labels: Vec<&str> = host.split('.').collect();
+    let keep = match labels.as_slice() {
+        [.., second, tld] if tld.len() == 2 && ["co", "com", "org", "net", "gov", "edu", "ac"].contains(second) => 3,
+        _ => 2,
+    };
+    let domain = labels[labels.len().saturating_sub(keep)..].join(".");
+    // API hosts without a home page of their own.
+    Some(if domain == "googleapis.com" { "google.com".into() } else { domain })
+}
 
-    /// "Conexión: Directo | Vía Fragua" and, when routed, this project's account.
-    fn render_routing(&self, ix: usize, s: &McpServer, route: Option<&Route>, in_project: bool, health: Option<&Health>, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let faint = |t: String| div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(t);
-        let routable = route.is_some() || mcp_proxy::target_for(s).is_some();
-        let mut col = div().flex().flex_col().gap(px(4.)).py(px(4.));
-        // Where it's installed: every project or only this one.
-        if matches!(s.scope, McpScope::User | McpScope::Local) {
-            let global = s.scope == McpScope::User;
-            col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).mr(px(2.)).child("Alcance"))
-                    .child(chip(("mcp-global", ix), "Global", global).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        if !global && this.busy.is_none() {
-                            this.move_scope(ix, true, cx);
-                        }
-                    })))
-                    .child(chip(("mcp-local", ix), "Este proyecto", !global).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        if global && this.busy.is_none() {
-                            this.move_scope(ix, false, cx);
-                        }
-                    }))),
-            );
+/// `name="value"` of an HTML tag (any quotes or none).
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(name) {
+        let at = from + i;
+        from = at + name.len();
+        let before = lower[..at].chars().last();
+        if !before.is_some_and(char::is_whitespace) {
+            continue;
         }
-        // Direct and asking for a login: Claude Code signs it in (its /mcp menu).
-        if route.is_none() && s.status.as_deref().is_some_and(|st| st.contains("auth")) && s.scope != McpScope::Account {
-            let cwd = s.repo.clone().or_else(|| self.repos.first().cloned());
-            col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(chip(("mcp-claude-login", ix), "Conectar en Claude", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(McpPanelEvent::SignInWithClaude { cwd: cwd.clone() });
-                    })))
-                    .child(faint("Abre Claude en /mcp: elige el servidor → Authenticate.".into())),
-            );
-        }
-        if !routable {
-            return col.child(faint("Solo directo: Fragua no puede conectarse a este servidor.".into())).into_any_element();
-        }
-        let via = route.is_some();
-        col = col.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).mr(px(2.)).child("Conexión"))
-                .child(chip(("mcp-direct", ix), "Directo", !via).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    if this.route_of(&this.servers[ix].name).is_some() {
-                        this.set_via_fragua(ix, false, cx);
-                    }
-                })))
-                .child(chip(("mcp-via", ix), "Vía Fragua", via).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    if this.route_of(&this.servers[ix].name).is_none() {
-                        this.set_via_fragua(ix, true, cx);
-                    }
-                }))),
-        );
-        let Some(r) = route else { return self.row_feedback(col, &s.name).into_any_element() };
-        let Some((_, pname)) = self.project.clone() else {
-            return col.child(faint("Abre un proyecto para conectarlo: cada proyecto usa su propia cuenta.".into())).into_any_element();
-        };
-        let http = matches!(r.target, mcp_proxy::Target::Http { .. });
-        let state = match (in_project, health) {
-            (false, _) => format!("En {pname}: sin conectar (sus sesiones no lo ven)"),
-            (true, Some(Health::NeedsLogin)) => format!("En {pname}: la sesión venció"),
-            (true, Some(Health::Error(e))) => format!("En {pname}: error — {e}"),
-            (true, _) if http && mcp_proxy::oauth::has_token(&mcp_proxy::account(&self.project.as_ref().unwrap().0, &r.alias)) => format!("En {pname}: conectado con su cuenta"),
-            (true, _) => format!("En {pname}: activo"),
-        };
-        col = col.child(faint(state));
-        let name = s.name.clone();
-        let mut actions = div().flex().items_center().gap(px(4.));
-        let busy = self.busy.is_some();
-        if !in_project || health == Some(&Health::NeedsLogin) {
-            let n = name.clone();
-            actions = actions.child(chip(("mcp-connect", ix), if http { "Conectar cuenta" } else { "Activar aquí" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                if !busy {
-                    this.connect(n.clone(), false, cx);
-                }
-            })));
-        } else if http {
-            let n = name.clone();
-            actions = actions.child(chip(("mcp-reconnect", ix), "Otra cuenta", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                if !busy {
-                    this.connect(n.clone(), true, cx);
-                }
-            })));
-        }
-        if in_project {
-            let n = name.clone();
-            actions = actions.child(chip(("mcp-unlink", ix), "Quitar de este proyecto", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                this.disconnect(n.clone(), cx);
-            })));
-        }
-        col = col.child(actions);
-        let others = r.projects.iter().filter(|p| Some(*p) != self.project.as_ref().map(|x| &x.0)).count();
-        if others > 0 {
-            col = col.child(faint(format!("También conectado en {others} proyecto(s) más, cada uno con su cuenta.")));
-        }
-        self.row_feedback(col, &s.name).into_any_element()
+        let rest = tag[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let rest = rest.trim_start();
+        return Some(match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or("").to_string(),
+            _ => rest.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or("").to_string(),
+        });
     }
+    None
+}
+
+/// The site's icons from its home page (`<link rel=icon>`), then `/favicon.ico`; saved in the
+/// browser's favicon cache. Blocking.
+fn fetch_icon(domain: &str) -> Option<PathBuf> {
+    use std::io::Read;
+    let origin = format!("https://{domain}");
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(8))).build().into();
+    let mut html = String::new();
+    if let Ok(mut r) = agent.get(&origin).header("User-Agent", "Mozilla/5.0 (Macintosh) Fragua").call() {
+        let _ = r.body_mut().as_reader().take(512 * 1024).read_to_string(&mut html);
+    }
+    let lower = html.to_ascii_lowercase();
+    let mut links = Vec::new();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<link") {
+        let start = from + i;
+        let end = lower[start..].find('>').map(|e| start + e).unwrap_or(lower.len());
+        let tag = &html[start..end];
+        from = end;
+        if !attr(tag, "rel").is_some_and(|r| r.to_ascii_lowercase().contains("icon")) {
+            continue;
+        }
+        let Some(href) = attr(tag, "href").filter(|h| !h.is_empty() && !h.starts_with("data:")) else { continue };
+        let href = if href.starts_with("http") {
+            href
+        } else if let Some(h) = href.strip_prefix("//") {
+            format!("https://{h}")
+        } else {
+            format!("{origin}/{}", href.trim_start_matches('/'))
+        };
+        links.push((href, attr(tag, "sizes").unwrap_or_default(), attr(tag, "type").unwrap_or_default()));
+    }
+    let candidates = crate::plugins::browser::favicon::rank(links);
+    crate::plugins::browser::favicon::fetch(domain, &origin, &candidates)
 }
 
 /// Asks the workspace for what the panel can't do itself.
 pub enum McpPanelEvent {
-    /// Open a Claude terminal in `cwd` on `/mcp`, where Claude Code signs in its own servers.
+    /// Open a Claude terminal in `cwd` on `/mcp`, where Claude Code signs in its servers.
     SignInWithClaude { cwd: Option<PathBuf> },
 }
 
@@ -577,7 +600,7 @@ impl Default for McpPanel {
 
 impl Render for McpPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let on_count = self.servers.iter().filter(|s| !self.off.contains(&s.id())).count();
+        let (active, inactive): (Vec<usize>, Vec<usize>) = (0..self.servers.len()).partition(|&i| is_active(&self.servers[i], &self.off));
         let header = div()
             .flex()
             .items_center()
@@ -588,7 +611,7 @@ impl Render for McpPanel {
             .border_t_1()
             .border_color(theme::rgb(theme::BORDER))
             .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::rgb(theme::TEXT_FAINT)).child("MCP SERVERS"))
-            .child(div().text_size(px(11.)).text_color(theme::rgb(theme::TEXT_MUTED)).child(format!("{on_count}/{}", self.servers.len())))
+            .child(div().text_size(px(11.)).text_color(theme::rgb(theme::TEXT_MUTED)).child(format!("{}/{}", active.len(), self.servers.len())))
             .when(self.checking, |d| d.child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child("revisando…")))
             .child(icon_action("mcp-refresh", "icons/fetch.svg", "Volver a leer").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.refresh();
@@ -598,9 +621,12 @@ impl Render for McpPanel {
             .child(icon_action("mcp-add", "icons/plus.svg", "Instalar un MCP").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_form(window, cx))));
 
         let mut list = div().flex().flex_col().pb(px(10.));
-        // On top, where it's seen (the list can be long); inside the form when it's open.
+        // On top, where it's seen (the list can be long); inside the form or the row otherwise.
         if let Some((m, err)) = self.message.clone().filter(|_| self.form.is_none() && self.message_for.is_none()) {
             list = list.child(div().mx(px(12.)).my(px(3.)).child(note(m, err)));
+        }
+        if let Some(b) = self.busy.clone().filter(|_| self.form.is_none() && self.message_for.is_none()) {
+            list = list.child(div().px(px(16.)).py(px(4.)).text_size(px(11.5)).text_color(theme::rgb(theme::TEXT_MUTED)).child(b));
         }
         if let Some(form) = self.render_form(cx) {
             list = list.child(form);
@@ -608,110 +634,72 @@ impl Render for McpPanel {
         if self.servers.is_empty() {
             list = list.child(div().px(px(16.)).py(px(4.)).text_size(px(12.)).text_color(theme::rgb(theme::TEXT_FAINT)).child("No hay MCPs instalados. Usa + para agregar uno."));
         }
-        for (ix, s) in self.servers.iter().enumerate() {
-            let on = !self.off.contains(&s.id());
-            let open = self.open == Some(ix);
-            let route = self.route_of(&s.name).cloned();
-            let pid = self.project.as_ref().map(|p| p.0.clone());
-            // Routed: what matters is this project's connection, not Claude's.
-            let in_project = route.as_ref().is_some_and(|r| pid.as_ref().is_some_and(|p| r.projects.contains(p)));
-            let health = self.health.get(&s.name).cloned();
-            let (needs_auth, failed, label): (bool, bool, &'static str) = match &route {
-                Some(_) if !in_project => (false, false, "fragua · sin conectar"),
-                Some(_) => match &health {
-                    Some(Health::NeedsLogin) => (true, false, "fragua · requiere login"),
-                    Some(Health::Error(_)) => (false, true, "fragua · error"),
-                    _ => (false, false, "fragua"),
-                },
-                None => {
-                    let needs = s.status.as_deref().is_some_and(|st| st.contains("auth"));
-                    (needs, s.status.as_deref().is_some_and(|st| st.contains("Failed") || st.starts_with('✗')), if needs { "requiere login" } else { s.scope.label() })
-                }
-            };
-            let dot = if !on || (route.is_some() && !in_project) { 0x5c6370 } else if failed { 0xe06c75 } else if needs_auth { 0xe5c07b } else { 0x98c379 };
-            let removable = s.scope.removable();
-            let shown = s.name.strip_prefix("claude.ai ").unwrap_or(&s.name).to_string();
+        for &ix in &active {
+            list = list.child(self.render_server(ix, &self.servers[ix], cx));
+        }
+        if !inactive.is_empty() {
+            let expanded = self.show_inactive;
             list = list.child(
                 div()
-                    .id(("mcp-row", ix))
-                    .group("mcp-row")
+                    .id("mcp-inactive")
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .pl(px(14.))
                     .pr(px(12.))
-                    .h(px(28.))
+                    .h(px(26.))
+                    .mt(px(4.))
                     .cursor_pointer()
                     .hover(|st| st.bg(theme::rgb(theme::HOVER)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open = if this.open == Some(ix) { None } else { Some(ix) };
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.show_inactive = !this.show_inactive;
                         cx.notify();
                     }))
-                    .child(div().size(px(7.)).flex_none().rounded_full().bg(theme::rgb(dot)))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(theme::rgb(if on { theme::TEXT } else { theme::TEXT_FAINT })).child(shown))
-                    .child(div().flex_none().text_size(px(10.5)).text_color(theme::rgb(if needs_auth && on { 0xe5c07b } else { theme::TEXT_FAINT })).child(label))
-                    .when(removable, |d| d.child(
-                        div()
-                            .id(("mcp-del", ix))
-                            .flex_none()
-                            .invisible()
-                            .group_hover("mcp-row", |st| st.visible())
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .hover(|st| st.bg(theme::rgb(theme::SELECTED)))
-                            .tooltip(|_, cx| cx.new(|_| crate::git_panel::Tooltip("Eliminar")).into())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.confirm_remove(ix, window, cx);
-                            }))
-                            .child(gpui::svg().path("icons/trash.svg").size(px(12.)).text_color(theme::rgb(theme::TEXT_MUTED))),
-                    ))
-                    .child(
-                        div()
-                            .id(("mcp-sw", ix))
-                            .cursor_pointer()
-                            .child(crate::tools_panel::switch(on))
-                            .tooltip(move |_, cx| cx.new(|_| crate::git_panel::Tooltip(if on { "Apagar para nuevas sesiones" } else { "Encender" })).into())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle(ix, cx);
-                            })),
-                    ),
+                    .child(gpui::svg().path(if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).size(px(11.)).flex_none().text_color(theme::rgb(theme::TEXT_FAINT)))
+                    .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::rgb(theme::TEXT_FAINT)).child("Inactivos"))
+                    .child(div().text_size(px(11.)).text_color(theme::rgb(theme::TEXT_FAINT)).child(inactive.len().to_string())),
             );
-            if open {
-                let mut body = div().flex().flex_col().gap(px(2.)).pl(px(29.)).pr(px(12.)).pb(px(6.));
-                body = body.child(div().text_size(px(11.)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_MUTED)).child(s.target.clone()));
-                if let Some(st) = &s.status {
-                    body = body.child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(st.clone()));
+            if expanded {
+                for &ix in &inactive {
+                    list = list.child(self.render_server(ix, &self.servers[ix], cx));
                 }
-                if s.scope == McpScope::Account && route.is_none() {
-                    body = body.child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child("Conector de claude.ai: se conecta o quita en claude.ai → Settings → Connectors."));
-                }
-                body = body.child(self.render_routing(ix, s, route.as_ref(), in_project, health.as_ref(), cx));
-                if let Some(r) = &s.repo {
-                    body = body.child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(r.display().to_string()));
-                }
-                let prefix = match &route {
-                    Some(r) => format!("mcp__{}__*", r.server_key()),
-                    None => format!("{}__*", claude_tools::mcp_prefix(&s.name)),
-                };
-                body = body.child(div().text_size(px(10.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_FAINT)).child(prefix));
-                list = list.child(body);
             }
         }
-        if let Some(b) = self.busy.as_ref().filter(|_| self.message_for.is_none()) {
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(16.))
-                    .py(px(4.))
-                    .child(div().flex_1().text_size(px(11.5)).text_color(theme::rgb(theme::TEXT_MUTED)).child(SharedString::from(b.clone())))
-                    .when(self.logging_in, |d| d.child(chip("mcp-cancel-login", "Cancelar", false).on_click(|_: &ClickEvent, _, _| mcp_proxy::oauth::cancel_login()))),
-            );
-        }
         div().flex().flex_col().child(header).child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attr, site_domain};
+
+    #[test]
+    fn domains() {
+        assert_eq!(site_domain("https://mcp.facebook.com/ads").as_deref(), Some("facebook.com"));
+        assert_eq!(site_domain("https://mcp.axiom.co/mcp").as_deref(), Some("axiom.co"));
+        assert_eq!(site_domain("https://api.example.co.uk:8443/x").as_deref(), Some("example.co.uk"));
+        assert_eq!(site_domain("http://localhost:3000/mcp"), None);
+        assert_eq!(site_domain("npx -y @mcp/fs"), None);
+    }
+
+    #[test]
+    fn attrs() {
+        let tag = r#"<link rel="icon" type='image/png' sizes=32x32 href="/fav.png""#;
+        assert_eq!(attr(tag, "rel").as_deref(), Some("icon"));
+        assert_eq!(attr(tag, "type").as_deref(), Some("image/png"));
+        assert_eq!(attr(tag, "sizes").as_deref(), Some("32x32"));
+        assert_eq!(attr(tag, "href").as_deref(), Some("/fav.png"));
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    /// Fetches real favicons (network): `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn fetches_favicons() {
+        for d in ["facebook.com", "axiom.co", "linear.app", "blokay.com", "google.com"] {
+            eprintln!("{d}: {:?}", super::fetch_icon(d));
+        }
     }
 }

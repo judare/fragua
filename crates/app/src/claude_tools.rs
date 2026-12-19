@@ -172,10 +172,6 @@ pub fn settings_json() -> String {
     let off = disabled();
     let mut deny: Vec<String> = hidden_builtin_tools().iter().map(|t| format!("mcp__juan-terminal__{t}")).collect();
     deny.extend(off.iter().filter_map(|id| id.strip_prefix("mcp:")).map(mcp_prefix));
-    // Servers routed through Fragua: Claude reaches them only as `fragua_<alias>`.
-    deny.extend(crate::mcp_proxy::routes().iter().map(|r| mcp_prefix(&r.name)));
-    deny.sort();
-    deny.dedup();
     if !deny.is_empty() {
         v["permissions"] = json!({"deny": deny});
     }
@@ -183,7 +179,7 @@ pub fn settings_json() -> String {
 }
 
 /// Rewrite the wrapper's settings file (if the shell integration created it).
-pub fn refresh_settings() {
+fn refresh_settings() {
     let p = workspace_state::state_dir().join("claude-hooks.json");
     if p.exists() {
         let _ = std::fs::write(p, settings_json());
@@ -348,6 +344,36 @@ pub fn parse_mcp_list(out: &str) -> Vec<McpServer> {
             Some(McpServer { name: name.to_string(), scope, repo: None, target, status: Some(status.trim().to_string()) })
         })
         .collect()
+}
+
+fn cli_cache_file() -> PathBuf {
+    workspace_state::state_dir().join("mcp-status.json")
+}
+
+/// The last `claude mcp list` seen for `cwd`: shown at once while a new one runs.
+pub fn cached_cli_servers(cwd: Option<&Path>) -> Vec<McpServer> {
+    let key = cwd.map(Path::to_path_buf).unwrap_or_else(home).display().to_string();
+    let v: Value = std::fs::read_to_string(cli_cache_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    v.get(&key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| {
+                    let name = e["name"].as_str()?.to_string();
+                    let scope = if e["account"].as_bool() == Some(true) { McpScope::Account } else { McpScope::Other };
+                    Some(McpServer { name, scope, repo: None, target: e["target"].as_str().unwrap_or("").into(), status: e["status"].as_str().map(String::from) })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Keep this `claude mcp list` result for the next time the panel opens.
+pub fn save_cli_servers(cwd: Option<&Path>, servers: &[McpServer]) {
+    let key = cwd.map(Path::to_path_buf).unwrap_or_else(home).display().to_string();
+    let mut v: Value = std::fs::read_to_string(cli_cache_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    v[key] = servers.iter().map(|s| json!({"name": s.name, "target": s.target, "status": s.status, "account": s.scope == McpScope::Account})).collect();
+    let _ = std::fs::write(cli_cache_file(), v.to_string());
 }
 
 /// `claude mcp list` run in `cwd` (slow: it health-checks every server). Empty on failure.

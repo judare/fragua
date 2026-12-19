@@ -262,8 +262,7 @@ impl Workspace {
                 p
             }
         };
-        let project = self.active_project().map(|p| (p.id.clone(), p.name.clone()));
-        mcp.update(cx, |m, cx| m.set_repos(repos, project, cx));
+        mcp.update(cx, |m, cx| m.set_repos(repos, cx));
         div().id("claude-board").flex().flex_col().size_full().overflow_y_scroll().child(header).child(list).child(mcp).into_any_element()
     }
 

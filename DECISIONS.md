@@ -103,20 +103,6 @@ Fragua runs, and Brave tab ids overflow AppleScript integers, so tabs are matche
 as text. Moving a host from /etc/hosts to Brave releases it from the hosts file at once (it stays
 blocked); Brave lists have no 24 h removal delay.
 
-## D16 — MCP servers through Fragua (per-project accounts)
-Any MCP server in the panel can be "Directo" (Claude connects, as before) or "Vía Fragua".
-Routed: Fragua sessions get `permissions.deny` on the original and a stdio entry
-`fragua_<alias>` (`juan-terminal --mcp-proxy <alias> <project>`) that relays every message to
-the real server, so tools read `mcp__fragua_<alias>__<tool>`. Routing is global; connections are
-per project: each project turns the server on for itself and signs in with its own account
-(Fragua's own OAuth: protected-resource metadata, dynamic client registration, PKCE, loopback
-redirect), so one project can use account A, another account B, a third none. Tokens are
-AES-encrypted files under `<state>/mcp-proxy/` (key in the Keychain: `security` can't take
-long values), refreshes serialized with `flock` across the per-session proxies. Each proxy
-connects on its own (no socket to the app): simpler, and works while Fragua's window is closed.
-Limits: servers without dynamic client registration (pre-approved clients only) and the legacy
-SSE transport can't be routed; only Fragua sessions use the proxy.
-
 ## Dependency policy
 Only crates that are already pulled by GPUI or are essential: `alacritty_terminal`, `ropey`,
 `tree-sitter` + grammars, `serde`, `serde_json`, `toml`, `anyhow`, `futures`, `libc`,

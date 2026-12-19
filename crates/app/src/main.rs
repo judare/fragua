@@ -33,7 +33,6 @@ mod language_servers;
 mod launcher;
 mod markdown_live;
 mod mcp_panel;
-mod mcp_proxy;
 mod moli;
 mod plugins;
 // Built-in plugins live in `plugins/<plugin>/`; re-exported here so `crate::<module>` paths
@@ -107,21 +106,11 @@ pub(crate) fn servers_mcp_config(project: &workspace_state::Project) -> Option<s
     }));
     // MCP servers of the active external plugins.
     servers.extend(plugins::mcp_servers());
-    // Servers routed through Fragua, with this project's account.
-    servers.extend(mcp_proxy::session_entries(&exe.display().to_string(), &project.id));
     let body = serde_json::json!({"mcpServers": servers}).to_string();
     if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
         std::fs::write(&path, body).ok()?;
     }
     Some(path)
-}
-
-/// Rewrite every project's `--mcp-config` (after routing changes): Claude reads it at start, so
-/// open terminals pick the change up on their next `claude`.
-pub(crate) fn refresh_all_mcp_configs() {
-    for p in workspace_state::StateStore::default_location().load().projects {
-        let _ = servers_mcp_config(&p);
-    }
 }
 
 fn main() {
@@ -168,11 +157,6 @@ fn main() {
         wa_gate::run();
         return;
     }
-    // An MCP server routed through Fragua (spawned by `claude` as `fragua_<alias>`).
-    if args.get(1).map(|s| s.as_str()) == Some("--mcp-proxy") {
-        mcp_proxy::serve::run(args.get(2).map(String::as_str).unwrap_or(""), args.get(3).map(String::as_str).unwrap_or(""));
-        return;
-    }
     // Stdio MCP server for Claude (spawned by `claude`, not a GUI launch).
     if std::env::args().any(|a| a == "--mcp-servers") {
         let project_id = std::env::var("JT_PROJECT_ID").unwrap_or_default();
@@ -212,6 +196,13 @@ fn main() {
     let env_result = if shell_env::needs_import() { shell_env::import_login_env() } else { "skipped (terminal)" };
     startup_log(&format!("env import: {env_result} in {:?}", started.elapsed()));
     shell_env::ensure_common_paths();
+    // "Vía Fragua" (MCP proxy) was removed: drop its routes and encrypted tokens if left over.
+    let (proxy_dir, proxy_cfg) = (workspace_state::state_dir().join("mcp-proxy"), workspace_state::state_dir().join("mcp-proxy.json"));
+    if proxy_dir.exists() || proxy_cfg.exists() {
+        let _ = std::fs::remove_dir_all(&proxy_dir);
+        let _ = std::fs::remove_file(&proxy_cfg);
+        sys::secret_delete("Fragua MCP", "token-key");
+    }
     // If launched from inside a Claude Code session (e.g. `open` run by Claude), don't pass
     // its session markers on to our terminals: they'd make `claude` there act as a child
     // session (no IDE auto-connect, transcript saving off).
