@@ -251,7 +251,8 @@ impl Workspace {
             }
         }
         let mcp = self.mcp_panel.get_or_insert_with(|| cx.new(|_| crate::mcp_panel::McpPanel::new())).clone();
-        mcp.update(cx, |m, cx| m.set_repos(repos, cx));
+        let project = self.active_project().map(|p| (p.id.clone(), p.name.clone()));
+        mcp.update(cx, |m, cx| m.set_repos(repos, project, cx));
         div().id("claude-board").flex().flex_col().size_full().overflow_y_scroll().child(header).child(list).child(mcp).into_any_element()
     }
 

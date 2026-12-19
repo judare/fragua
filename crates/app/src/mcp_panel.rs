@@ -1,14 +1,17 @@
 //! MCP servers under the Claude sessions board: what Claude Code loads here, a switch per
 //! server (off = denied in sessions started in Fragua), delete (`claude mcp remove`) and
 //! install (`claude mcp add`, from a URL, a command or a pasted `claude mcp add …`).
+//! Each server can be reached directly by Claude or through Fragua (`mcp_proxy`), and then
+//! connected per project, each project with its own account.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use gpui::{ClickEvent, Context, Entity, Focusable, FontWeight, PromptLevel, Render, SharedString, Window, div, prelude::*, px};
 
 use crate::claude_tools::{self, McpScope, McpServer};
 use crate::git_panel::icon_action;
+use crate::mcp_proxy::{self, Health, Route};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
@@ -32,17 +35,42 @@ pub struct McpPanel {
     form: Option<AddForm>,
     busy: Option<String>,
     message: Option<(String, bool)>,
+    /// Active project (id, name): where "Vía Fragua" connections are made.
+    project: Option<(String, String)>,
+    /// Servers routed through Fragua.
+    routes: Vec<Route>,
+    /// Health of the routed servers in the active project, by server name.
+    health: HashMap<String, Health>,
+    /// A sign-in is waiting for the browser (can be cancelled).
+    logging_in: bool,
 }
 
 impl McpPanel {
     pub fn new() -> Self {
-        Self { repos: Vec::new(), loaded: false, servers: Vec::new(), cli: Vec::new(), checking: false, off: BTreeSet::new(), open: None, form: None, busy: None, message: None }
+        Self {
+            repos: Vec::new(),
+            loaded: false,
+            servers: Vec::new(),
+            cli: Vec::new(),
+            checking: false,
+            off: BTreeSet::new(),
+            open: None,
+            form: None,
+            busy: None,
+            message: None,
+            project: None,
+            routes: Vec::new(),
+            health: HashMap::new(),
+            logging_in: false,
+        }
     }
 
     /// Cheap when the repos didn't change (the board repaints every second).
-    pub fn set_repos(&mut self, repos: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if repos != self.repos || !self.loaded {
+    pub fn set_repos(&mut self, repos: Vec<PathBuf>, project: Option<(String, String)>, cx: &mut Context<Self>) {
+        if repos != self.repos || project != self.project || !self.loaded {
             self.repos = repos;
+            self.project = project;
+            self.health.clear();
             self.loaded = true;
             self.refresh();
             self.check(cx);
@@ -56,11 +84,23 @@ impl McpPanel {
         }
         self.checking = true;
         let cwd = self.repos.first().cloned();
+        let pid = self.project.as_ref().map(|p| p.0.clone());
+        let routes = mcp_proxy::routes();
         cx.spawn(async move |this, cx| {
-            let cli = cx.background_executor().spawn(async move { claude_tools::cli_servers(cwd.as_deref()) }).await;
+            let (cli, health) = cx
+                .background_executor()
+                .spawn(async move {
+                    let health: HashMap<String, Health> = match &pid {
+                        Some(pid) => routes.iter().filter(|r| r.projects.contains(pid)).map(|r| (r.name.clone(), mcp_proxy::probe(r, pid))).collect(),
+                        None => HashMap::new(),
+                    };
+                    (claude_tools::cli_servers(cwd.as_deref()), health)
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.checking = false;
                 this.cli = cli;
+                this.health = health;
                 this.refresh();
                 cx.notify();
             });
@@ -76,6 +116,17 @@ impl McpPanel {
         }
         let extra: Vec<McpServer> = self.cli.iter().filter(|c| !servers.iter().any(|s| s.name == c.name)).cloned().collect();
         servers.extend(extra);
+        // Routed servers stay listed even if their original was removed.
+        self.routes = mcp_proxy::routes();
+        for r in &self.routes {
+            if !servers.iter().any(|s| s.name == r.name) {
+                let target = match &r.target {
+                    mcp_proxy::Target::Http { url, .. } => url.clone(),
+                    mcp_proxy::Target::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
+                };
+                servers.push(McpServer { name: r.name.clone(), scope: McpScope::Other, repo: None, target, status: None });
+            }
+        }
         self.servers = servers;
         self.off = claude_tools::disabled();
         if self.open.is_some_and(|i| i >= self.servers.len()) {
@@ -130,6 +181,7 @@ impl McpPanel {
             let result = cx.background_executor().spawn(async move { job() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
+                this.logging_in = false;
                 let ok = result.is_ok();
                 this.message = Some(match result {
                     Ok(m) => (m, false),
@@ -144,6 +196,68 @@ impl McpPanel {
             });
         })
         .detach();
+    }
+
+    fn route_of(&self, name: &str) -> Option<&Route> {
+        self.routes.iter().find(|r| r.name == name)
+    }
+
+    /// Directo (Claude connects) or Vía Fragua (Claude asks Fragua, Fragua connects).
+    fn set_via_fragua(&mut self, ix: usize, via: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.servers.get(ix).cloned() else { return };
+        let target = if via {
+            match mcp_proxy::target_for(&s) {
+                Some(t) => Some(t),
+                None => {
+                    self.message = Some((format!("{}: Fragua no puede conectarse a este servidor (SSE o plugin)", s.name), true));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.message = Some(match mcp_proxy::set_route(&s.name, target) {
+            Ok(Some(r)) => (format!("{} pasa por Fragua como {}. Conéctalo en cada proyecto que lo use.", s.name, r.server_key()), false),
+            Ok(None) => (format!("{} vuelve a conectarse directo desde Claude.", s.name), false),
+            Err(e) => (format!("{}: {e}", s.name), true),
+        });
+        self.refresh();
+        self.check(cx);
+        cx.notify();
+    }
+
+    /// Turn a routed server on in the active project, signing in (in the browser) when it
+    /// needs it. `fresh` signs in again from scratch (another account).
+    fn connect(&mut self, name: String, fresh: bool, cx: &mut Context<Self>) {
+        let (Some(route), Some((pid, pname))) = (self.route_of(&name).cloned(), self.project.clone()) else { return };
+        self.logging_in = true;
+        let shown = name.strip_prefix("claude.ai ").unwrap_or(&name).to_string();
+        self.run(format!("Conectando {shown} en {pname}… (termina el login en el navegador)"), cx, move || {
+            let account = mcp_proxy::account(&pid, &route.alias);
+            if fresh {
+                mcp_proxy::oauth::forget(&account);
+            }
+            if let mcp_proxy::Target::Http { url, headers } = &route.target
+                && mcp_proxy::probe(&route, &pid) != Health::Ok
+            {
+                mcp_proxy::oauth::login(&account, url, headers)?;
+            }
+            mcp_proxy::set_in_project(&route.name, &pid, true)?;
+            Ok(format!("{shown} conectado en {pname}. Aplica a las sesiones de Claude que abras desde ahora."))
+        });
+    }
+
+    fn disconnect(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some((pid, pname)) = self.project.clone() else { return };
+        let shown = name.strip_prefix("claude.ai ").unwrap_or(&name).to_string();
+        self.message = Some(match mcp_proxy::set_in_project(&name, &pid, false) {
+            Ok(()) => (format!("{shown} quitado de {pname} (y su sesión cerrada)."), false),
+            Err(e) => (e.to_string(), true),
+        });
+        self.health.remove(&name);
+        self.refresh();
+        cx.notify();
     }
 
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -261,6 +375,100 @@ impl McpPanel {
     }
 }
 
+/// A small text button.
+fn chip(id: impl Into<gpui::ElementId>, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(7.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_size(px(11.))
+        .border_1()
+        .border_color(theme::rgb(theme::BORDER))
+        .when(active, |d| d.bg(theme::rgb(theme::SELECTED)).text_color(theme::rgb(theme::TEXT)))
+        .when(!active, |d| d.text_color(theme::rgb(theme::TEXT_MUTED)).hover(|s| s.text_color(theme::rgb(theme::TEXT))))
+        .child(label)
+}
+
+impl McpPanel {
+    /// "Conexión: Directo | Vía Fragua" and, when routed, this project's account.
+    fn render_routing(&self, ix: usize, s: &McpServer, route: Option<&Route>, in_project: bool, health: Option<&Health>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let faint = |t: String| div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(t);
+        let routable = route.is_some() || mcp_proxy::target_for(s).is_some();
+        let mut col = div().flex().flex_col().gap(px(4.)).py(px(4.));
+        if !routable {
+            return col.child(faint("Solo directo: Fragua no puede conectarse a este servidor.".into())).into_any_element();
+        }
+        let via = route.is_some();
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).mr(px(2.)).child("Conexión"))
+                .child(chip(("mcp-direct", ix), "Directo", !via).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if this.route_of(&this.servers[ix].name).is_some() {
+                        this.set_via_fragua(ix, false, cx);
+                    }
+                })))
+                .child(chip(("mcp-via", ix), "Vía Fragua", via).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if this.route_of(&this.servers[ix].name).is_none() {
+                        this.set_via_fragua(ix, true, cx);
+                    }
+                }))),
+        );
+        let Some(r) = route else { return col.into_any_element() };
+        let Some((_, pname)) = self.project.clone() else {
+            return col.child(faint("Abre un proyecto para conectarlo: cada proyecto usa su propia cuenta.".into())).into_any_element();
+        };
+        let http = matches!(r.target, mcp_proxy::Target::Http { .. });
+        let state = match (in_project, health) {
+            (false, _) => format!("En {pname}: sin conectar (sus sesiones no lo ven)"),
+            (true, Some(Health::NeedsLogin)) => format!("En {pname}: la sesión venció"),
+            (true, Some(Health::Error(e))) => format!("En {pname}: error — {e}"),
+            (true, _) if http && mcp_proxy::oauth::has_token(&mcp_proxy::account(&self.project.as_ref().unwrap().0, &r.alias)) => format!("En {pname}: conectado con su cuenta"),
+            (true, _) => format!("En {pname}: activo"),
+        };
+        col = col.child(faint(state));
+        let name = s.name.clone();
+        let mut actions = div().flex().items_center().gap(px(4.));
+        let busy = self.busy.is_some();
+        if !in_project || health == Some(&Health::NeedsLogin) {
+            let n = name.clone();
+            actions = actions.child(chip(("mcp-connect", ix), if http { "Conectar cuenta" } else { "Activar aquí" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if !busy {
+                    this.connect(n.clone(), false, cx);
+                }
+            })));
+        } else if http {
+            let n = name.clone();
+            actions = actions.child(chip(("mcp-reconnect", ix), "Otra cuenta", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if !busy {
+                    this.connect(n.clone(), true, cx);
+                }
+            })));
+        }
+        if in_project {
+            let n = name.clone();
+            actions = actions.child(chip(("mcp-unlink", ix), "Quitar de este proyecto", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.disconnect(n.clone(), cx);
+            })));
+        }
+        col = col.child(actions);
+        let others = r.projects.iter().filter(|p| Some(*p) != self.project.as_ref().map(|x| &x.0)).count();
+        if others > 0 {
+            col = col.child(faint(format!("También conectado en {others} proyecto(s) más, cada uno con su cuenta.")));
+        }
+        col.into_any_element()
+    }
+}
+
 impl Default for McpPanel {
     fn default() -> Self {
         Self::new()
@@ -299,9 +507,24 @@ impl Render for McpPanel {
         for (ix, s) in self.servers.iter().enumerate() {
             let on = !self.off.contains(&s.id());
             let open = self.open == Some(ix);
-            let needs_auth = s.status.as_deref().is_some_and(|st| st.contains("auth"));
-            let failed = s.status.as_deref().is_some_and(|st| st.contains("Failed") || st.starts_with('✗'));
-            let dot = if !on { 0x5c6370 } else if failed { 0xe06c75 } else if needs_auth { 0xe5c07b } else { 0x98c379 };
+            let route = self.route_of(&s.name).cloned();
+            let pid = self.project.as_ref().map(|p| p.0.clone());
+            // Routed: what matters is this project's connection, not Claude's.
+            let in_project = route.as_ref().is_some_and(|r| pid.as_ref().is_some_and(|p| r.projects.contains(p)));
+            let health = self.health.get(&s.name).cloned();
+            let (needs_auth, failed, label): (bool, bool, &'static str) = match &route {
+                Some(_) if !in_project => (false, false, "fragua · sin conectar"),
+                Some(_) => match &health {
+                    Some(Health::NeedsLogin) => (true, false, "fragua · requiere login"),
+                    Some(Health::Error(_)) => (false, true, "fragua · error"),
+                    _ => (false, false, "fragua"),
+                },
+                None => {
+                    let needs = s.status.as_deref().is_some_and(|st| st.contains("auth"));
+                    (needs, s.status.as_deref().is_some_and(|st| st.contains("Failed") || st.starts_with('✗')), if needs { "requiere login" } else { s.scope.label() })
+                }
+            };
+            let dot = if !on || (route.is_some() && !in_project) { 0x5c6370 } else if failed { 0xe06c75 } else if needs_auth { 0xe5c07b } else { 0x98c379 };
             let removable = s.scope.removable();
             let shown = s.name.strip_prefix("claude.ai ").unwrap_or(&s.name).to_string();
             list = list.child(
@@ -322,7 +545,7 @@ impl Render for McpPanel {
                     }))
                     .child(div().size(px(7.)).flex_none().rounded_full().bg(theme::rgb(dot)))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(theme::rgb(if on { theme::TEXT } else { theme::TEXT_FAINT })).child(shown))
-                    .child(div().flex_none().text_size(px(10.5)).text_color(theme::rgb(if needs_auth && on { 0xe5c07b } else { theme::TEXT_FAINT })).child(if needs_auth { "requiere login" } else { s.scope.label() }))
+                    .child(div().flex_none().text_size(px(10.5)).text_color(theme::rgb(if needs_auth && on { 0xe5c07b } else { theme::TEXT_FAINT })).child(label))
                     .when(removable, |d| d.child(
                         div()
                             .id(("mcp-del", ix))
@@ -358,18 +581,32 @@ impl Render for McpPanel {
                 if let Some(st) = &s.status {
                     body = body.child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(st.clone()));
                 }
-                if s.scope == McpScope::Account {
+                if s.scope == McpScope::Account && route.is_none() {
                     body = body.child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child("Conector de claude.ai: se conecta o quita en claude.ai → Settings → Connectors."));
                 }
+                body = body.child(self.render_routing(ix, s, route.as_ref(), in_project, health.as_ref(), cx));
                 if let Some(r) = &s.repo {
                     body = body.child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(r.display().to_string()));
                 }
-                body = body.child(div().text_size(px(10.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_FAINT)).child(format!("{}__*", claude_tools::mcp_prefix(&s.name))));
+                let prefix = match &route {
+                    Some(r) => format!("mcp__{}__*", r.server_key()),
+                    None => format!("{}__*", claude_tools::mcp_prefix(&s.name)),
+                };
+                body = body.child(div().text_size(px(10.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_FAINT)).child(prefix));
                 list = list.child(body);
             }
         }
         if let Some(b) = &self.busy {
-            list = list.child(div().px(px(16.)).py(px(4.)).text_size(px(11.5)).text_color(theme::rgb(theme::TEXT_MUTED)).child(SharedString::from(b.clone())));
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(4.))
+                    .child(div().flex_1().text_size(px(11.5)).text_color(theme::rgb(theme::TEXT_MUTED)).child(SharedString::from(b.clone())))
+                    .when(self.logging_in, |d| d.child(chip("mcp-cancel-login", "Cancelar", false).on_click(|_: &ClickEvent, _, _| mcp_proxy::oauth::cancel_login()))),
+            );
         }
         if let Some((m, err)) = &self.message {
             list = list.child(

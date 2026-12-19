@@ -33,6 +33,7 @@ mod language_servers;
 mod launcher;
 mod markdown_live;
 mod mcp_panel;
+mod mcp_proxy;
 mod moli;
 mod plugins;
 // Built-in plugins live in `plugins/<plugin>/`; re-exported here so `crate::<module>` paths
@@ -106,11 +107,21 @@ pub(crate) fn servers_mcp_config(project: &workspace_state::Project) -> Option<s
     }));
     // MCP servers of the active external plugins.
     servers.extend(plugins::mcp_servers());
+    // Servers routed through Fragua, with this project's account.
+    servers.extend(mcp_proxy::session_entries(&exe.display().to_string(), &project.id));
     let body = serde_json::json!({"mcpServers": servers}).to_string();
     if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
         std::fs::write(&path, body).ok()?;
     }
     Some(path)
+}
+
+/// Rewrite every project's `--mcp-config` (after routing changes): Claude reads it at start, so
+/// open terminals pick the change up on their next `claude`.
+pub(crate) fn refresh_all_mcp_configs() {
+    for p in workspace_state::StateStore::default_location().load().projects {
+        let _ = servers_mcp_config(&p);
+    }
 }
 
 fn main() {
@@ -155,6 +166,11 @@ fn main() {
     // PreToolUse hook of the read-only WhatsApp reply drafts.
     if args.get(1).map(|s| s.as_str()) == Some("--wa-tool-gate") {
         wa_gate::run();
+        return;
+    }
+    // An MCP server routed through Fragua (spawned by `claude` as `fragua_<alias>`).
+    if args.get(1).map(|s| s.as_str()) == Some("--mcp-proxy") {
+        mcp_proxy::serve::run(args.get(2).map(String::as_str).unwrap_or(""), args.get(3).map(String::as_str).unwrap_or(""));
         return;
     }
     // Stdio MCP server for Claude (spawned by `claude`, not a GUI launch).

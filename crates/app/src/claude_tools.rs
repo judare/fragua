@@ -172,6 +172,10 @@ pub fn settings_json() -> String {
     let off = disabled();
     let mut deny: Vec<String> = hidden_builtin_tools().iter().map(|t| format!("mcp__juan-terminal__{t}")).collect();
     deny.extend(off.iter().filter_map(|id| id.strip_prefix("mcp:")).map(mcp_prefix));
+    // Servers routed through Fragua: Claude reaches them only as `fragua_<alias>`.
+    deny.extend(crate::mcp_proxy::routes().iter().map(|r| mcp_prefix(&r.name)));
+    deny.sort();
+    deny.dedup();
     if !deny.is_empty() {
         v["permissions"] = json!({"deny": deny});
     }
@@ -179,7 +183,7 @@ pub fn settings_json() -> String {
 }
 
 /// Rewrite the wrapper's settings file (if the shell integration created it).
-fn refresh_settings() {
+pub fn refresh_settings() {
     let p = workspace_state::state_dir().join("claude-hooks.json");
     if p.exists() {
         let _ = std::fs::write(p, settings_json());
@@ -319,6 +323,18 @@ pub fn mcp_servers(repos: &[PathBuf]) -> Vec<McpServer> {
         }
     }
     out
+}
+
+/// A server's entry in its config file (`~/.claude.json` or the repo's `.mcp.json`).
+pub fn server_definition(server: &McpServer) -> Option<Value> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let def = match (server.scope, &server.repo) {
+        (McpScope::User, _) => read(home().join(".claude.json"))?.get("mcpServers")?.get(&server.name)?.clone(),
+        (McpScope::Local, Some(r)) => read(home().join(".claude.json"))?.get("projects")?.get(r.to_string_lossy().as_ref())?.get("mcpServers")?.get(&server.name)?.clone(),
+        (McpScope::Project, Some(r)) => read(r.join(".mcp.json"))?.get("mcpServers")?.get(&server.name)?.clone(),
+        _ => return None,
+    };
+    Some(def)
 }
 
 /// Parse `claude mcp list`: `name: target - status` per line.
