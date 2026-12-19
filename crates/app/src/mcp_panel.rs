@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use gpui::{ClickEvent, Context, Entity, Focusable, FontWeight, PromptLevel, Render, SharedString, Window, div, prelude::*, px};
+use gpui::{ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight, PromptLevel, Render, SharedString, Window, div, prelude::*, px};
 
 use crate::claude_tools::{self, McpScope, McpServer};
 use crate::git_panel::icon_action;
@@ -43,6 +43,8 @@ pub struct McpPanel {
     health: HashMap<String, Health>,
     /// A sign-in is waiting for the browser (can be cancelled).
     logging_in: bool,
+    /// Server whose row shows the busy line and the message (a connect started there).
+    message_for: Option<String>,
 }
 
 impl McpPanel {
@@ -62,6 +64,7 @@ impl McpPanel {
             routes: Vec::new(),
             health: HashMap::new(),
             logging_in: false,
+            message_for: None,
         }
     }
 
@@ -136,6 +139,7 @@ impl McpPanel {
 
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(s) = self.servers.get(ix).cloned() else { return };
+        self.message_for = None;
         let on = !self.off.contains(&s.id());
         self.message = Some(match claude_tools::set_mcp_enabled(&s.name, !on) {
             Ok(()) => (format!("{} {}. Aplica a las sesiones de Claude que abras desde ahora.", s.name, if on { "apagado" } else { "encendido" }), false),
@@ -147,6 +151,7 @@ impl McpPanel {
 
     fn confirm_remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.servers.get(ix).cloned() else { return };
+        self.message_for = None;
         let detail = format!(
             "Ejecuta: claude mcp remove -s {} {}{}",
             s.scope.flag(),
@@ -198,6 +203,17 @@ impl McpPanel {
         .detach();
     }
 
+    /// Global ↔ this project, for servers in the config files.
+    fn move_scope(&mut self, ix: usize, to_global: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.servers.get(ix).cloned() else { return };
+        self.message_for = Some(s.name.clone());
+        let repo = self.repos.first().cloned();
+        let name = s.name.clone();
+        self.run(format!("Moviendo {name}…"), cx, move || {
+            claude_tools::move_mcp(&s, to_global, repo.as_deref()).map(|()| format!("{name} ahora es {}.", if to_global { "global" } else { "de este proyecto" }))
+        });
+    }
+
     fn route_of(&self, name: &str) -> Option<&Route> {
         self.routes.iter().find(|r| r.name == name)
     }
@@ -205,6 +221,7 @@ impl McpPanel {
     /// Directo (Claude connects) or Vía Fragua (Claude asks Fragua, Fragua connects).
     fn set_via_fragua(&mut self, ix: usize, via: bool, cx: &mut Context<Self>) {
         let Some(s) = self.servers.get(ix).cloned() else { return };
+        self.message_for = Some(s.name.clone());
         let target = if via {
             match mcp_proxy::target_for(&s) {
                 Some(t) => Some(t),
@@ -232,6 +249,7 @@ impl McpPanel {
     fn connect(&mut self, name: String, fresh: bool, cx: &mut Context<Self>) {
         let (Some(route), Some((pid, pname))) = (self.route_of(&name).cloned(), self.project.clone()) else { return };
         self.logging_in = true;
+        self.message_for = Some(name.clone());
         let shown = name.strip_prefix("claude.ai ").unwrap_or(&name).to_string();
         self.run(format!("Conectando {shown} en {pname}… (termina el login en el navegador)"), cx, move || {
             let account = mcp_proxy::account(&pid, &route.alias);
@@ -251,6 +269,7 @@ impl McpPanel {
     fn disconnect(&mut self, name: String, cx: &mut Context<Self>) {
         let Some((pid, pname)) = self.project.clone() else { return };
         let shown = name.strip_prefix("claude.ai ").unwrap_or(&name).to_string();
+        self.message_for = Some(name.clone());
         self.message = Some(match mcp_proxy::set_in_project(&name, &pid, false) {
             Ok(()) => (format!("{shown} quitado de {pname} (y su sesión cerrada)."), false),
             Err(e) => (e.to_string(), true),
@@ -286,6 +305,7 @@ impl McpPanel {
     }
 
     fn install(&mut self, cx: &mut Context<Self>) {
+        self.message_for = None;
         let Some(f) = &self.form else { return };
         let (name, target) = (f.name.read(cx).content.clone(), f.target.read(cx).content.clone());
         let repo = (!f.global).then(|| self.repos.first().cloned()).flatten();
@@ -367,12 +387,25 @@ impl McpPanel {
                                 .text_color(theme::rgb(0xffffff))
                                 .when(!busy, |d| d.cursor_pointer())
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install(cx)))
-                                .child("Instalar"),
+                                .child(if busy { "Instalando…" } else { "Instalar" }),
                         ),
                 )
+                .when_some(self.message.clone(), |d, (m, err)| d.child(note(m, err)))
                 .into_any_element(),
         )
     }
+}
+
+/// An error or confirmation line.
+fn note(m: String, err: bool) -> gpui::Div {
+    div()
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(4.))
+        .bg(theme::rgb(if err { 0x3a1f22 } else { 0x1d2b22 }))
+        .text_size(px(11.5))
+        .text_color(theme::rgb(if err { 0xf0b3b8 } else { 0xa8d8a0 }))
+        .child(m)
 }
 
 /// A small text button.
@@ -392,11 +425,70 @@ fn chip(id: impl Into<gpui::ElementId>, label: &'static str, active: bool) -> gp
 }
 
 impl McpPanel {
+    /// The busy line and the message of an action started in this server's row.
+    fn row_feedback(&self, mut col: gpui::Div, name: &str) -> gpui::Div {
+        if self.message_for.as_deref() != Some(name) {
+            return col;
+        }
+        if let Some(b) = &self.busy {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().text_size(px(11.)).text_color(theme::rgb(theme::TEXT_MUTED)).child(SharedString::from(b.clone())))
+                    .when(self.logging_in, |d| d.child(chip("mcp-cancel-row", "Cancelar", false).on_click(|_: &ClickEvent, _, _| mcp_proxy::oauth::cancel_login()))),
+            );
+        }
+        if let Some((m, err)) = self.message.clone() {
+            col = col.child(note(m, err));
+        }
+        col
+    }
+
     /// "Conexión: Directo | Vía Fragua" and, when routed, this project's account.
     fn render_routing(&self, ix: usize, s: &McpServer, route: Option<&Route>, in_project: bool, health: Option<&Health>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let faint = |t: String| div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(t);
         let routable = route.is_some() || mcp_proxy::target_for(s).is_some();
         let mut col = div().flex().flex_col().gap(px(4.)).py(px(4.));
+        // Where it's installed: every project or only this one.
+        if matches!(s.scope, McpScope::User | McpScope::Local) {
+            let global = s.scope == McpScope::User;
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).mr(px(2.)).child("Alcance"))
+                    .child(chip(("mcp-global", ix), "Global", global).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if !global && this.busy.is_none() {
+                            this.move_scope(ix, true, cx);
+                        }
+                    })))
+                    .child(chip(("mcp-local", ix), "Este proyecto", !global).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if global && this.busy.is_none() {
+                            this.move_scope(ix, false, cx);
+                        }
+                    }))),
+            );
+        }
+        // Direct and asking for a login: Claude Code signs it in (its /mcp menu).
+        if route.is_none() && s.status.as_deref().is_some_and(|st| st.contains("auth")) && s.scope != McpScope::Account {
+            let cwd = s.repo.clone().or_else(|| self.repos.first().cloned());
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(chip(("mcp-claude-login", ix), "Conectar en Claude", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(McpPanelEvent::SignInWithClaude { cwd: cwd.clone() });
+                    })))
+                    .child(faint("Abre Claude en /mcp: elige el servidor → Authenticate.".into())),
+            );
+        }
         if !routable {
             return col.child(faint("Solo directo: Fragua no puede conectarse a este servidor.".into())).into_any_element();
         }
@@ -420,7 +512,7 @@ impl McpPanel {
                     }
                 }))),
         );
-        let Some(r) = route else { return col.into_any_element() };
+        let Some(r) = route else { return self.row_feedback(col, &s.name).into_any_element() };
         let Some((_, pname)) = self.project.clone() else {
             return col.child(faint("Abre un proyecto para conectarlo: cada proyecto usa su propia cuenta.".into())).into_any_element();
         };
@@ -465,9 +557,17 @@ impl McpPanel {
         if others > 0 {
             col = col.child(faint(format!("También conectado en {others} proyecto(s) más, cada uno con su cuenta.")));
         }
-        col.into_any_element()
+        self.row_feedback(col, &s.name).into_any_element()
     }
 }
+
+/// Asks the workspace for what the panel can't do itself.
+pub enum McpPanelEvent {
+    /// Open a Claude terminal in `cwd` on `/mcp`, where Claude Code signs in its own servers.
+    SignInWithClaude { cwd: Option<PathBuf> },
+}
+
+impl EventEmitter<McpPanelEvent> for McpPanel {}
 
 impl Default for McpPanel {
     fn default() -> Self {
@@ -498,6 +598,10 @@ impl Render for McpPanel {
             .child(icon_action("mcp-add", "icons/plus.svg", "Instalar un MCP").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_form(window, cx))));
 
         let mut list = div().flex().flex_col().pb(px(10.));
+        // On top, where it's seen (the list can be long); inside the form when it's open.
+        if let Some((m, err)) = self.message.clone().filter(|_| self.form.is_none() && self.message_for.is_none()) {
+            list = list.child(div().mx(px(12.)).my(px(3.)).child(note(m, err)));
+        }
         if let Some(form) = self.render_form(cx) {
             list = list.child(form);
         }
@@ -596,7 +700,7 @@ impl Render for McpPanel {
                 list = list.child(body);
             }
         }
-        if let Some(b) = &self.busy {
+        if let Some(b) = self.busy.as_ref().filter(|_| self.message_for.is_none()) {
             list = list.child(
                 div()
                     .flex()
@@ -606,20 +710,6 @@ impl Render for McpPanel {
                     .py(px(4.))
                     .child(div().flex_1().text_size(px(11.5)).text_color(theme::rgb(theme::TEXT_MUTED)).child(SharedString::from(b.clone())))
                     .when(self.logging_in, |d| d.child(chip("mcp-cancel-login", "Cancelar", false).on_click(|_: &ClickEvent, _, _| mcp_proxy::oauth::cancel_login()))),
-            );
-        }
-        if let Some((m, err)) = &self.message {
-            list = list.child(
-                div()
-                    .mx(px(12.))
-                    .my(px(3.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(4.))
-                    .bg(theme::rgb(if *err { 0x3a1f22 } else { 0x1d2b22 }))
-                    .text_size(px(11.5))
-                    .text_color(theme::rgb(if *err { 0xf0b3b8 } else { 0xa8d8a0 }))
-                    .child(m.clone()),
             );
         }
         div().flex().flex_col().child(header).child(list)

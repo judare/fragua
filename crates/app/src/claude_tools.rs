@@ -387,6 +387,17 @@ pub fn remove_mcp(server: &McpServer) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Move a server between global (user) and this project (local in `repo`): its definition is
+/// re-added in the other scope, then removed from the old one.
+pub fn move_mcp(server: &McpServer, to_global: bool, repo: Option<&Path>) -> anyhow::Result<()> {
+    let def = server_definition(server).ok_or_else(|| anyhow::anyhow!("No encuentro la configuración de {}", server.name))?;
+    let (scope, cwd) = if to_global { ("user", home()) } else { ("local", repo.map(Path::to_path_buf).ok_or_else(|| anyhow::anyhow!("Este proyecto no tiene repositorio"))?) };
+    run_claude(&["mcp".into(), "add-json".into(), "-s".into(), scope.into(), server.name.clone(), def.to_string()], &cwd)?;
+    let old = server.repo.clone().unwrap_or_else(home);
+    run_claude(&["mcp".into(), "remove".into(), "-s".into(), server.scope.flag().into(), server.name.clone()], &old)?;
+    Ok(())
+}
+
 /// The `claude` arguments that install a server: a full `claude mcp add …` pasted as is, a URL
 /// (HTTP transport) or a command line (stdio).
 pub fn add_args(name: &str, target: &str, scope: McpScope) -> Result<Vec<String>, String> {
@@ -399,14 +410,16 @@ pub fn add_args(name: &str, target: &str, scope: McpScope) -> Result<Vec<String>
         }
         return Ok(args);
     }
+    // "Meta ads" → "meta-ads": Claude's names can't have spaces.
+    let name = &name.split_whitespace().collect::<Vec<_>>().join("-");
     if name.is_empty() {
-        return Err("Give the server a name".into());
+        return Err("Ponle un nombre al servidor".into());
     }
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
-        return Err("Name: letters, numbers, - _ . only".into());
+        return Err("Nombre: solo letras, números, - _ .".into());
     }
     if target.is_empty() {
-        return Err("Give a URL or the command that starts the server".into());
+        return Err("Pon la URL o el comando que inicia el servidor".into());
     }
     let mut args: Vec<String> = ["mcp", "add", "-s", scope.flag()].map(String::from).to_vec();
     if target.starts_with("http://") || target.starts_with("https://") {
@@ -448,6 +461,7 @@ mod tests {
         assert_eq!(add_args("", "claude mcp add x -- y", McpScope::User).unwrap(), ["mcp", "add", "x", "--", "y"]);
         assert!(add_args("", "npx x", McpScope::User).is_err());
         assert!(add_args("a", "claude rm -rf", McpScope::User).is_err());
+        assert_eq!(add_args("Meta ads", "https://mcp.facebook.com/ads", McpScope::Local).unwrap()[6], "Meta-ads");
     }
 
     #[test]

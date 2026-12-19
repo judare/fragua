@@ -1107,6 +1107,18 @@ impl Workspace {
         self.open_claude_resume(cwd, repository, None, window, cx);
     }
 
+    /// Claude tab opened on `/mcp`, to sign in a server Claude Code connects to directly.
+    pub(crate) fn open_claude_on_mcp(&mut self, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.spawn_terminal(cwd, None, window, cx) {
+            view.update(cx, |t, cx| {
+                t.label = Some("Claude · MCP".into());
+                t.send_input("claude /mcp\r");
+                cx.notify();
+            });
+            self.persist(cx);
+        }
+    }
+
     /// Codex CLI tab (`codex` in the login shell), offered when it's installed.
     fn open_codex(&mut self, cwd: Option<PathBuf>, repository: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.spawn_terminal(cwd, repository, window, cx) {

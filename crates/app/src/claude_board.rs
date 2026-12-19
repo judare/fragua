@@ -250,7 +250,18 @@ impl Workspace {
                 repos.push(p);
             }
         }
-        let mcp = self.mcp_panel.get_or_insert_with(|| cx.new(|_| crate::mcp_panel::McpPanel::new())).clone();
+        let mcp = match self.mcp_panel.clone() {
+            Some(p) => p,
+            None => {
+                let p = cx.new(|_| crate::mcp_panel::McpPanel::new());
+                let sub = cx.subscribe_in(&p, window, |this, _, e: &crate::mcp_panel::McpPanelEvent, window, cx| match e {
+                    crate::mcp_panel::McpPanelEvent::SignInWithClaude { cwd } => this.open_claude_on_mcp(cwd.clone(), window, cx),
+                });
+                self._subscriptions.push(sub);
+                self.mcp_panel = Some(p.clone());
+                p
+            }
+        };
         let project = self.active_project().map(|p| (p.id.clone(), p.name.clone()));
         mcp.update(cx, |m, cx| m.set_repos(repos, project, cx));
         div().id("claude-board").flex().flex_col().size_full().overflow_y_scroll().child(header).child(list).child(mcp).into_any_element()

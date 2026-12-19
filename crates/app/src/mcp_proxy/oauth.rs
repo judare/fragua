@@ -326,6 +326,8 @@ struct Discovery {
     registration_endpoint: Option<String>,
     resource: String,
     scope: Option<String>,
+    /// The server hands out refresh tokens (Meta, for one, doesn't: its tokens just expire).
+    refreshes: bool,
 }
 
 fn discover(url: &str, headers: &std::collections::BTreeMap<String, String>) -> Result<Discovery> {
@@ -375,6 +377,7 @@ fn discover(url: &str, headers: &std::collections::BTreeMap<String, String>) -> 
         registration_endpoint,
         resource: prm.as_ref().and_then(|p| p["resource"].as_str()).map(String::from).unwrap_or_else(|| url.split(['?', '#']).next().unwrap_or(url).to_string()),
         scope: (!scopes.is_empty()).then(|| scopes.join(" ")),
+        refreshes: meta["grant_types_supported"].as_array().is_none_or(|a| a.iter().any(|g| g == "refresh_token")),
     })
 }
 
@@ -442,7 +445,7 @@ pub fn login(account: &str, url: &str, headers: &std::collections::BTreeMap<Stri
     let mut reg_body = json!({
         "client_name": "Fragua",
         "redirect_uris": [redirect],
-        "grant_types": ["authorization_code", "refresh_token"],
+        "grant_types": if d.refreshes { json!(["authorization_code", "refresh_token"]) } else { json!(["authorization_code"]) },
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
     });
@@ -455,7 +458,7 @@ pub fn login(account: &str, url: &str, headers: &std::collections::BTreeMap<Stri
     let reg: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status >= 400 || reg["client_id"].as_str().is_none() {
         let msg = reg["error_description"].as_str().or(reg["error"].as_str()).unwrap_or(&text);
-        bail!("El servidor no aceptó registrar a Fragua como cliente (HTTP {status}): {msg}");
+        bail!("{msg} — este servidor solo acepta clientes aprobados (no registra a Fragua). Usa «Directo».");
     }
     let mut t = Tokens {
         client_id: reg["client_id"].as_str().unwrap_or_default().to_string(),
