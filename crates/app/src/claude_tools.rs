@@ -321,6 +321,22 @@ pub fn mcp_servers(repos: &[PathBuf]) -> Vec<McpServer> {
     out
 }
 
+/// Local-scope servers (`~/.claude.json` → `projects.<dir>.mcpServers`) of these folders, first
+/// definition of each name wins (ours excluded).
+pub fn project_local_servers<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>) -> Vec<(String, Value)> {
+    let Some(cfg) = std::fs::read_to_string(home().join(".claude.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return Vec::new() };
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for d in dirs {
+        let Some(map) = cfg.get("projects").and_then(|p| p.get(d.to_string_lossy().as_ref())).and_then(|p| p.get("mcpServers")).and_then(Value::as_object) else { continue };
+        for (name, def) in map {
+            if name != "juan-terminal" && !out.iter().any(|(n, _)| n == name) {
+                out.push((name.clone(), def.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// A server's entry in its config file (`~/.claude.json` or the repo's `.mcp.json`).
 pub fn server_definition(server: &McpServer) -> Option<Value> {
     let read = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());

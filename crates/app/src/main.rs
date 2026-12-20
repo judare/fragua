@@ -106,6 +106,11 @@ pub(crate) fn servers_mcp_config(project: &workspace_state::Project) -> Option<s
     }));
     // MCP servers of the active external plugins.
     servers.extend(plugins::mcp_servers());
+    // Servers installed "for this project" (Claude's local scope) apply only to the exact folder
+    // they were added in; Claude runs in the root or any repo, so every session gets all of them.
+    for (name, def) in claude_tools::project_local_servers(project.root.iter().chain(project.repositories.iter().map(|r| &r.path))) {
+        servers.entry(name).or_insert(def);
+    }
     let body = serde_json::json!({"mcpServers": servers}).to_string();
     if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
         std::fs::write(&path, body).ok()?;
