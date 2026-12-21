@@ -18,6 +18,7 @@ mod brave;
 mod calc;
 mod claude_board;
 mod claude_bridge;
+mod claude_models;
 mod claude_sessions;
 mod claude_tools;
 mod assets;

@@ -123,12 +123,11 @@ fn usage_meter(id: &'static str, label: &'static str, w: (f32, i64)) -> gpui::St
 
 #[derive(Clone, Debug, PartialEq)]
 enum ClaudeMenu {
-    Model,
+    Model(Vec<crate::claude_models::ClaudeModel>),
     Effort,
     History(Vec<crate::claude_sessions::SessionInfo>),
 }
 
-const MODELS: &[(&str, &str)] = &[("Opus 5.5", "claude-opus-5-5"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Haiku 5.5", "claude-haiku-5-5"), ("Fable 5.2", "claude-fable-5-2")];
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Rows of Claude Code's TUI that Fragua shows natively (welcome banner, mode and
@@ -432,7 +431,7 @@ impl TerminalView {
     }
 
     fn toggle_menu(&mut self, menu: ClaudeMenu, cx: &mut Context<Self>) {
-        let same = std::mem::discriminant(&menu) == self.claude_menu.as_ref().map(std::mem::discriminant).unwrap_or(std::mem::discriminant(&ClaudeMenu::Model)) && self.claude_menu.is_some();
+        let same = self.claude_menu.as_ref().is_some_and(|m| std::mem::discriminant(m) == std::mem::discriminant(&menu));
         self.claude_menu = if same { None } else { Some(menu) };
         cx.notify();
     }
@@ -505,9 +504,9 @@ impl TerminalView {
                     .child(div().text_size(px(11.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_MUTED)).child(format!("{:.0}%", pct))),
             )
             .child(div().w(px(1.)).h(px(14.)).bg(theme::rgb(theme::BORDER)))
-            .child(chip("claude-model", if st.model.is_empty() { "model".into() } else { st.model.clone() }, matches!(menu, Some(ClaudeMenu::Model))).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(chip("claude-model", if st.model.is_empty() { "model".into() } else { st.model.clone() }, matches!(menu, Some(ClaudeMenu::Model(_)))).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                this.toggle_menu(ClaudeMenu::Model, cx)
+                this.toggle_menu(ClaudeMenu::Model(crate::claude_models::list()), cx)
             })))
             .child(chip("claude-effort", st.effort.clone().unwrap_or_else(|| "effort".into()), matches!(menu, Some(ClaudeMenu::Effort))).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -574,12 +573,13 @@ impl TerminalView {
                 .child(div().flex_none().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(hint))
         };
         Some(match menu {
-            ClaudeMenu::Model => {
+            ClaudeMenu::Model(models) => {
                 let mut p = panel().bottom(px(32.)).left(px(40.)).w(px(220.));
-                for (label, id) in MODELS {
+                for crate::claude_models::ClaudeModel { label, id } in models {
                     let cmd = format!("/model {id}");
-                    let active = st.model_id.starts_with(id);
-                    p = p.child(item(SharedString::from(format!("m-{id}")), label.to_string(), String::new(), active).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| this.claude_command(cmd.clone(), w, cx))));
+                    // The status id may carry a context suffix: `claude-opus-5-6[1m]`.
+                    let active = st.model_id.split('[').next() == Some(id.as_str());
+                    p = p.child(item(SharedString::from(format!("m-{id}")), label, String::new(), active).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| this.claude_command(cmd.clone(), w, cx))));
                 }
                 p.into_any_element()
             }
