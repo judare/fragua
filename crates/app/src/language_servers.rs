@@ -49,6 +49,11 @@ impl LanguageServers {
         self.slots.clear();
     }
 
+    /// Stop the servers of one kind; open files start them again (e.g. after an update).
+    pub fn stop(&mut self, kind: ServerKind) {
+        self.slots.retain(|(k, _), _| *k != kind);
+    }
+
     pub fn running(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .slots
@@ -68,34 +73,29 @@ pub fn app_tools_dir() -> PathBuf {
     workspace_state::state_dir().join("tools")
 }
 
-/// tsgo binary: project-local first, then the app-managed install, then PATH. Prefers the
-/// native binary over the npm `node` wrapper (one process less, ~40 MB less RAM).
+/// TypeScript language server (plugin "TypeScript"): the project's own TypeScript 7 native
+/// `tsc` first (root, then repo), a project-local `tsgo` (native preview), then Fragua's
+/// install, then a `tsgo` on PATH. Native binaries over npm's `node` wrappers (one process
+/// less, ~40 MB less RAM). `None` with the plugin off.
 pub fn locate_tsgo(root: &Path, repo: &Path) -> Option<PathBuf> {
-    let native = |nm: PathBuf| nm.join("@typescript/native-preview-darwin-arm64/lib/tsgo");
-    let app_nm = app_tools_dir().join("tsgo/node_modules");
-    [root.join("node_modules"), repo.join("node_modules"), app_nm]
-        .into_iter()
-        .flat_map(|nm| [native(nm.clone()), nm.join(".bin/tsgo")])
-        .find(|p| p.is_file())
+    if !crate::plugins::enabled(crate::plugins::TYPESCRIPT) {
+        return None;
+    }
+    use crate::plugins::typescript::native_tsc;
+    let preview = |nm: &Path| [nm.join("@typescript/native-preview-darwin-arm64/lib/tsgo"), nm.join(".bin/tsgo")].into_iter().find(|p| p.is_file());
+    let project = [root.join("node_modules"), repo.join("node_modules")];
+    project
+        .iter()
+        .find_map(|nm| native_tsc(nm).or_else(|| preview(nm)))
+        .or_else(|| native_tsc(&crate::plugins::typescript::install_dir().join("node_modules")))
+        .or_else(|| preview(&app_tools_dir().join("tsgo/node_modules")))
         .or_else(|| code_quality::which("tsgo"))
 }
 
+/// Install the latest TypeScript (the plugin's install). Blocking.
 pub fn install_tsgo() -> anyhow::Result<PathBuf> {
-    let dir = app_tools_dir().join("tsgo");
-    std::fs::create_dir_all(&dir)?;
-    let npm = code_quality::which("npm").ok_or_else(|| anyhow::anyhow!("npm not found on PATH"))?;
-    let out = crate::sys::command(npm)
-        .arg("install")
-        .arg("--prefix")
-        .arg(&dir)
-        .args(["--no-audit", "--no-fund", "@typescript/native-preview"])
-        .output()?;
-    if !out.status.success() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let bin = dir.join("node_modules/.bin/tsgo");
-    anyhow::ensure!(bin.is_file(), "tsgo was not installed");
-    Ok(bin)
+    let latest = crate::plugins::typescript::latest_version()?;
+    crate::plugins::typescript::install(&latest)
 }
 
 /// Intelephense: project-local (`node_modules/.bin`), then the app-managed install, then PATH.
@@ -246,6 +246,17 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Restart the TypeScript servers (new compiler installed): stop them, then reattach every
+    /// open editor.
+    pub(crate) fn restart_typescript_servers(&mut self, cx: &mut Context<Self>) {
+        self.lsp.stop(ServerKind::TypeScript);
+        self.sync_server_status(cx);
+        let views: Vec<Entity<EditorView>> = self.editors.values().flat_map(|t| t.tabs.iter().cloned()).collect();
+        for view in views {
+            self.attach_file_tools(&view, cx);
+        }
     }
 
     /// Decide which servers a freshly opened file needs.

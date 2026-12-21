@@ -152,8 +152,8 @@ impl ToolsPanel {
     fn confirm_install_tsgo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Info,
-            "Install TypeScript Go (tsgo)?",
-            Some(&format!("Runs npm install @typescript/native-preview into\n{} (≈10 MB download). Your repositories are not modified.", crate::language_servers::app_tools_dir().join("tsgo").display())),
+            "Install TypeScript 7?",
+            Some(&format!("Runs npm install typescript@latest (the native compiler) into\n{} (≈10 MB download). Your repositories are not modified. Updates: Plugins → TypeScript.", crate::plugins::typescript::install_dir().display())),
             &["Install", "Cancel"],
             cx,
         );
@@ -742,11 +742,11 @@ impl Render for ToolsPanel {
 
         // Language servers.
         let ts_servers: Vec<String> = self.servers.iter().filter(|s| !s.starts_with(crate::language_servers::PHP_SERVER)).cloned().collect();
-        list = list.child(header("TYPESCRIPT", "tsgo · live errors", false));
+        list = list.child(header("TYPESCRIPT", "TypeScript 7 · live errors", false));
         list = server_rows(list, "tsgo", self.tsgo.as_ref(), &ts_servers, "Servers start when you open a TS/JS file.");
         if self.tsgo.is_none() {
             list = list.child(
-                div().pl(px(44.)).py(px(6.)).child(tool_button("tsgo-install", "Install tsgo", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.confirm_install_tsgo(w, cx)))),
+                div().pl(px(44.)).py(px(6.)).child(tool_button("tsgo-install", "Install TypeScript 7", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.confirm_install_tsgo(w, cx)))),
             );
         }
         if self.tsgo_busy {

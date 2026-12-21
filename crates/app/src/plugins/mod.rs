@@ -16,7 +16,7 @@
 //!
 //! Layout: one folder per built-in plugin, `plugins/<plugin>/mod.rs` with its `manifest()`, an
 //! `ABOUT` text for its page and its code (`media/`, `whatsapp/`, `google/`, `http/`,
-//! `clipboard/`, `two_factor/`, `passwords/`, `ssh/`, `ai_usage/`, `brave_fab/`, `website_blocker/`, `video_editor/`); `panel.rs` is the
+//! `clipboard/`, `two_factor/`, `passwords/`, `ssh/`, `ai_usage/`, `brave_fab/`, `website_blocker/`, `video_editor/`, `typescript/`); `panel.rs` is the
 //! Plugins list in the sidebar and `detail.rs` the page each plugin opens in a tab. The host (workspace, launcher, MCP server) asks
 //! `plugins::enabled(id)` / `plugins::setting(id, key)` at each integration point.
 
@@ -35,6 +35,7 @@ pub mod panel;
 pub mod passwords;
 pub mod ssh;
 pub mod two_factor;
+pub mod typescript;
 pub mod video_editor;
 pub mod website_blocker;
 pub mod whatsapp;
@@ -61,6 +62,7 @@ pub const BROWSER: &str = "browser";
 pub const DESKTOP: &str = "desktop";
 pub const ORCA: &str = "orca";
 pub const DISK_SPACE: &str = "disk-space";
+pub const TYPESCRIPT: &str = "typescript";
 
 /// Built-ins that start switched off (they need permissions and act in other apps).
 const DEFAULT_OFF: &[&str] = &[PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA, DISK_SPACE];
@@ -210,6 +212,7 @@ pub fn builtins() -> Vec<Manifest> {
         browser::manifest(),
         desktop::manifest(),
         disk_space::manifest(),
+        typescript::manifest(),
     ];
     all.into_iter().filter(|m| available(&m.id)).collect()
 }
@@ -277,6 +280,7 @@ pub fn about(id: &str) -> &'static str {
         BROWSER => browser::ABOUT,
         DESKTOP => desktop::ABOUT,
         DISK_SPACE => disk_space::ABOUT,
+        TYPESCRIPT => typescript::ABOUT,
         _ => "",
     }
 }
@@ -291,6 +295,7 @@ pub fn config_view(id: &str, ws: gpui::WeakEntity<crate::workspace::Workspace>, 
         MEDIA => Some(cx.new(media::MediaConfig::new).into()),
         PASSWORDS => Some(cx.new(|cx| passwords::page::PasswordsConfig::new(window, cx)).into()),
         WEBSITE_BLOCKER => Some(cx.new(|cx| website_blocker::config::BlockerConfig::new(ws, window, cx)).into()),
+        TYPESCRIPT => Some(cx.new(|cx| typescript::TypeScriptConfig::new(ws, cx)).into()),
         _ => None,
     }
 }
@@ -385,7 +390,7 @@ pub fn wanted(id: &str) -> bool {
 }
 
 fn is_builtin(id: &str) -> bool {
-    [MEDIA, WHATSAPP, TWO_FACTOR, SSH, AI_USAGE, WEBSITE_BLOCKER, CLIPBOARD, GOOGLE, HTTP, BRAVE_FAB, PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA, DISK_SPACE].contains(&id)
+    [MEDIA, WHATSAPP, TWO_FACTOR, SSH, AI_USAGE, WEBSITE_BLOCKER, CLIPBOARD, GOOGLE, HTTP, BRAVE_FAB, PASSWORDS, VIDEO_EDITOR, BROWSER, DESKTOP, ORCA, DISK_SPACE, TYPESCRIPT].contains(&id)
 }
 
 /// Whether the plugin is active right now.

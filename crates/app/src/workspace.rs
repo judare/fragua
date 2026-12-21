@@ -3084,7 +3084,7 @@ impl Workspace {
     }
 
     /// Find oxfmt/oxlint for the file's repository (cached) and hand them to the editor.
-    fn attach_file_tools(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
+    pub(crate) fn attach_file_tools(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
         let Some(path) = view.read(cx).path().cloned() else { return };
         if view.read(cx).asset.is_some() || view.read(cx).docx.is_some() {
             return;
