@@ -96,25 +96,33 @@ mod win {
     }
 }
 
+/// Run `cmd` without waiting for it. A child nobody waits for stays as a zombie until the app
+/// quits and counts against the per-user process limit, so a thread reaps it.
+pub fn detach(cmd: &mut std::process::Command) {
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new().name("reap".into()).stack_size(64 * 1024).spawn(move || child.wait());
+    }
+}
+
 /// Open a file, folder or URL with its default app (`open` / `start`).
 pub fn open(target: impl AsRef<std::ffi::OsStr>) {
     #[cfg(target_os = "macos")]
-    let _ = crate::sys::command("/usr/bin/open").arg(target).spawn();
+    detach(command("/usr/bin/open").arg(target));
     #[cfg(windows)]
     {
-        let _ = command("explorer.exe").arg(target).spawn();
+        detach(command("explorer.exe").arg(target));
     }
 }
 
 /// Show a file selected in Finder / Explorer.
 pub fn reveal(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
-    let _ = crate::sys::command("/usr/bin/open").arg("-R").arg(path).spawn();
+    detach(command("/usr/bin/open").arg("-R").arg(path));
     #[cfg(windows)]
     {
         let mut arg = std::ffi::OsString::from("/select,");
         arg.push(path.as_os_str());
-        let _ = crate::sys::command("explorer.exe").arg(arg).spawn();
+        detach(command("explorer.exe").arg(arg));
     }
 }
 
@@ -359,5 +367,23 @@ mod tests {
         assert_eq!(crate::win_keys("cmd--", false), "ctrl--");
         assert_eq!(crate::win_keys("ctrl-tab", true), "ctrl-tab");
         assert_eq!(crate::win_keys("cmd-k cmd-s", false), "ctrl-k ctrl-s");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_children_are_reaped() {
+        let dir = std::env::temp_dir().join(format!("jt-detach-{}", std::process::id()));
+        super::detach(super::command("/bin/sh").arg("-c").arg(format!("echo $$ > '{}'", dir.display())));
+        let mut pid = None;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            pid = pid.or_else(|| std::fs::read_to_string(&dir).ok().and_then(|s| s.trim().parse::<i32>().ok()));
+            // A zombie still answers signal 0; a reaped child doesn't.
+            if pid.is_some_and(|p| !super::pid_alive(p)) {
+                let _ = std::fs::remove_file(&dir);
+                return;
+            }
+        }
+        panic!("child {pid:?} was never reaped");
     }
 }

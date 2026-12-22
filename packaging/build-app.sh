@@ -48,7 +48,7 @@ cat > "$WORK/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Grabar notas de voz para WhatsApp y usar el micrófono en páginas del navegador.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Dictar mensajes a Claude, grabar notas de voz para WhatsApp y usar el micrófono en páginas del navegador.</string>
   <key>NSCameraUsageDescription</key><string>Usar la cámara en páginas del navegador (videollamadas).</string>
   <key>CFBundleURLTypes</key>
   <array>

@@ -110,12 +110,12 @@ pub fn apply_dock() {
 
 /// Shows a Finder window (like clicking it in the Dock: a new one if there's none).
 pub fn open_finder() {
-    let _ = crate::sys::command("/usr/bin/open").args(["-a", "Finder"]).spawn();
+    crate::sys::detach(crate::sys::command("/usr/bin/open").args(["-a", "Finder"]));
 }
 
 pub fn open_trash() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let _ = crate::sys::command("/usr/bin/open").arg(home.join(".Trash")).spawn();
+    crate::sys::detach(crate::sys::command("/usr/bin/open").arg(home.join(".Trash")));
 }
 
 /// Finder's icon as a PNG (converted once from the app's .icns).

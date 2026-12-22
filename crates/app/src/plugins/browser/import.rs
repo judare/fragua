@@ -37,7 +37,7 @@ pub const NO_ACCESS: &str = "macOS no deja que Fragua lea los datos de Brave. Da
 
 /// Opens the Full Disk Access pane of System Settings.
 pub fn open_privacy_settings() {
-    let _ = crate::sys::command("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles").spawn();
+    crate::sys::detach(crate::sys::command("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"));
 }
 
 /// Seconds between 1601-01-01 (Chromium's epoch) and 1970-01-01.

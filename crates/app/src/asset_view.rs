@@ -736,7 +736,7 @@ impl AssetView {
         // The file itself (pastes as a file in Finder, Mail, WhatsApp…).
         list = list.child(item("asset-m-copy-file", "Copiar archivo").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             let p = this.path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = crate::sys::command("osascript").args(["-e", &format!("set the clipboard to (POSIX file \"{p}\")")]).spawn();
+            crate::sys::detach(crate::sys::command("osascript").args(["-e", &format!("set the clipboard to (POSIX file \"{p}\")")]));
             close(this, cx);
         })));
         list = list.child(item("asset-m-copy-path", "Copiar ruta").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

@@ -220,7 +220,7 @@ pub fn sidebar_card(_cx: &App) -> Option<gpui::AnyElement> {
             Some((
                 "Ver log",
                 Box::new(|| {
-                    let _ = crate::sys::command("open").arg("-e").arg(log_path()).spawn();
+                    crate::sys::detach(crate::sys::command("open").arg("-e").arg(log_path()));
                 }),
             )),
             false,

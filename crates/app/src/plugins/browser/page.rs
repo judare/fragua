@@ -655,7 +655,7 @@ impl BrowserPage {
                         .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                         .tooltip(move |_, cx| cx.new(|_| crate::git_panel::DynTooltip("Mostrar en Finder".into())).into())
                         .on_click(move |_, _, _| {
-                            let _ = crate::sys::command("open").arg("-R").arg(&path).spawn();
+                            crate::sys::detach(crate::sys::command("open").arg("-R").arg(&path));
                         }),
                 )
             })

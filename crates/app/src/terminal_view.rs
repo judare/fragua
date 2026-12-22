@@ -143,6 +143,20 @@ pub fn is_claude_chrome_row(text: &str) -> bool {
     t.contains("▐▛███▛█") || t.contains("▝▜██████▀") || t.starts_with("▝▝   ▝▝") || (t.contains("auto mode on") && t.contains("shift+tab")) || t.ends_with("· /effort")
 }
 
+/// Claude's input box is on screen (`❯` right under its top rule), not a dialog (`❯ 1. Yes`).
+fn has_input_box(rows: &[String]) -> bool {
+    rows.windows(2).any(|w| {
+        let rule = w[0].trim();
+        rule.chars().take_while(|c| *c == '─').count() >= 10 && w[1].trim_start().starts_with('❯')
+    })
+}
+
+/// Voice message to Claude (mic button in the Claude bar).
+enum Voice {
+    Recording(crate::voice::Recorder),
+    Transcribing,
+}
+
 /// Claude (via hooks) says this terminal needs a look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attention {
@@ -154,6 +168,11 @@ pub enum Attention {
 
 pub struct TerminalView {
     session: TerminalSession,
+    /// Notified when there is output to paint. Only `render` reads it, so output repaints just
+    /// the window showing this terminal: every window reads all the `TerminalView`s (badges,
+    /// sessions board), and notifying the view itself would redraw them all for hidden tabs.
+    output: Entity<()>,
+    voice: Option<Voice>,
     focus_handle: FocusHandle,
     snapshot: Snapshot,
     title: Option<String>,
@@ -266,6 +285,8 @@ impl TerminalView {
 
         Self {
             session,
+            output: cx.new(|_| ()),
+            voice: None,
             focus_handle,
             snapshot: Snapshot::default(),
             title: None,
@@ -430,6 +451,183 @@ impl TerminalView {
         .detach();
     }
 
+    // ---- voice messages ----
+
+    fn voice_dir() -> PathBuf {
+        workspace_state::state_dir().join("voice")
+    }
+
+    fn voice_error(&self, detail: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window.prompt(gpui::PromptLevel::Warning, "Voice message", Some(detail), &["OK"], cx);
+    }
+
+    fn start_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice.is_some() {
+            return;
+        }
+        if let Err(e) = whatsapp::transcribe::dictation_ready() {
+            self.voice_error(&e, window, cx);
+            return;
+        }
+        match crate::voice::Recorder::start_at(&Self::voice_dir(), 16_000) {
+            Ok(r) => self.voice = Some(Voice::Recording(r)),
+            Err(e) => return self.voice_error(&e, window, cx),
+        }
+        self.claude_menu = None;
+        window.focus(&self.focus_handle);
+        cx.notify();
+        // Timer and input level.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                let recording = this.update(cx, |this, cx| {
+                    let on = matches!(this.voice, Some(Voice::Recording(_)));
+                    if on {
+                        this.output.update(cx, |_, cx| cx.notify());
+                    }
+                    on
+                });
+                if !recording.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+        self.voice = None;
+        cx.notify();
+    }
+
+    /// Stop recording, transcribe and send the text to Claude as a prompt.
+    fn send_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Voice::Recording(rec)) = self.voice.take() else { return };
+        window.focus(&self.focus_handle);
+        cx.notify();
+        let wav = Self::voice_dir().join(format!("{}-{}.wav", std::process::id(), self.jt_id));
+        if let Err(e) = rec.finish_wav(&wav) {
+            return self.voice_error(&e, window, cx);
+        }
+        self.voice = Some(Voice::Transcribing);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = whatsapp::transcribe::dictate(&wav);
+                    let _ = std::fs::remove_file(&wav);
+                    res
+                })
+                .await;
+            let typed = this.update_in(cx, |this, window, cx| {
+                this.voice = None;
+                cx.notify();
+                match res {
+                    Ok(t) if t.is_empty() => this.voice_error("No words were recognized.", window, cx),
+                    Ok(t) if this.accepts_prompt() => {
+                        let bytes = encode_paste(&t, this.snapshot.mode.bracketed_paste);
+                        this.write_user_input(bytes, cx);
+                        return true;
+                    }
+                    Ok(t) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(t));
+                        this.voice_error("Claude isn't ready for a message (it closed or is waiting for an answer). The text is in the clipboard.", window, cx);
+                    }
+                    Err(e) => this.voice_error(&e, window, cx),
+                }
+                false
+            });
+            if !typed.unwrap_or(false) {
+                return;
+            }
+            // Enter goes apart: right behind a paste, Claude takes it as part of the text.
+            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.accepts_prompt() {
+                    this.write_user_input(b"\r".to_vec(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Claude is in front and typed text goes to its input box: Enter must never run the text in
+    /// the shell nor answer a permission dialog.
+    fn accepts_prompt(&self) -> bool {
+        if self.exit_code.is_some() || !self.is_claude_running() {
+            return false;
+        }
+        let mut snap = Snapshot::default();
+        self.session.scroll_to_bottom();
+        self.session.snapshot(&mut snap);
+        has_input_box(&(0..snap.rows).map(|r| snap.row_text(r)).collect::<Vec<_>>())
+    }
+
+    fn render_voice(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let button = |id: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .px(px(7.))
+                .h(px(20.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(theme::rgb(theme::TEXT_MUTED))
+                .hover(|s| s.bg(theme::rgb(theme::HOVER)).text_color(theme::rgb(theme::TEXT)))
+                .tooltip(move |_, cx| cx.new(|_| crate::git_panel::Tooltip(tip)).into())
+        };
+        let icon = |path: &'static str, color: u32| gpui::svg().path(path).size(px(12.)).text_color(theme::rgb(color));
+        match &self.voice {
+            None => button("claude-voice", "Record a voice message: it's transcribed on this Mac and sent to Claude")
+                .child(icon("icons/mic.svg", theme::TEXT_MUTED))
+                .child("Voice")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.start_voice(window, cx)
+                }))
+                .into_any_element(),
+            Some(Voice::Transcribing) => div().flex_none().px(px(7.)).text_size(px(11.5)).text_color(theme::rgb(theme::ACCENT)).child("Transcribing…").into_any_element(),
+            Some(Voice::Recording(rec)) => {
+                let secs = rec.elapsed().as_secs();
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .rounded(px(4.))
+                    .bg(theme::rgb(theme::BRAND_TINT))
+                    .child(
+                        button("claude-voice-cancel", "Discard (Esc)").child(icon("icons/close.svg", theme::TEXT_MUTED)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_voice(cx)
+                        })),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(theme::rgb(0x2e3138))
+                            .child(div().h_full().rounded_full().w(px(36. * rec.level())).bg(theme::rgb(0xe06c75))),
+                    )
+                    .child(div().px(px(5.)).text_size(px(11.)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT)).child(format!("{}:{:02}", secs / 60, secs % 60)))
+                    .child(
+                        button("claude-voice-send", "Transcribe and send (Enter)").text_color(theme::rgb(theme::ACCENT)).child(icon("icons/send.svg", theme::ACCENT)).child("Send").on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.send_voice(window, cx)
+                            },
+                        )),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
     fn toggle_menu(&mut self, menu: ClaudeMenu, cx: &mut Context<Self>) {
         let same = self.claude_menu.as_ref().is_some_and(|m| std::mem::discriminant(m) == std::mem::discriminant(&menu));
         self.claude_menu = if same { None } else { Some(menu) };
@@ -534,6 +732,7 @@ impl TerminalView {
                         this.pick_in_brave(window, cx)
                     })),
             )
+            .child(self.render_voice(cx))
             .child(div().flex_1())
             .when_some(st.five_hour, |d, w| d.child(usage_meter("rl-5h", "5h", w)))
             .when_some(st.seven_day, |d, w| d.child(usage_meter("rl-7d", "week", w)))
@@ -728,7 +927,7 @@ impl TerminalView {
                 if self.attention.is_some() && !self.is_claude_running() {
                     self.clear_attention(cx);
                 }
-                cx.notify()
+                self.output.update(cx, |_, cx| cx.notify());
             }
             SessionEvent::Title(t) => {
                 self.title = Some(t);
@@ -772,6 +971,12 @@ impl TerminalView {
             return; // IME composition in progress: let the input handler process it.
         }
         let ks = &event.keystroke;
+        // While recording, Enter sends the voice message and Esc drops it.
+        if matches!(self.voice, Some(Voice::Recording(_))) && !ks.modifiers.modified() && matches!(ks.key.as_str(), "enter" | "escape") {
+            if ks.key == "enter" { self.send_voice(window, cx) } else { self.cancel_voice(cx) }
+            cx.stop_propagation();
+            return;
+        }
         let input = KeyInput {
             key: &ks.key,
             ctrl: ks.modifiers.control,
@@ -1172,6 +1377,7 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = self.output.read(cx); // repaint on output
         let focused = self.focus_handle.is_focused(window);
         let exited = self.exit_code;
         let claude = self.exit_code.is_none() && self.is_claude_running();
@@ -1180,6 +1386,9 @@ impl Render for TerminalView {
             if !claude {
                 self.claude_menu = None;
                 self.claude_status = None;
+                if matches!(self.voice, Some(Voice::Recording(_))) {
+                    self.voice = None;
+                }
             }
         }
         let bar = claude.then(|| self.render_claude_bar(cx));
@@ -2327,5 +2536,23 @@ mod tone_tests {
         for l in ["", "hello world", "Compiling foo v0.1.0", "  ✓ 12ms", "errors: 0 files", "the warnings are fine", "Terrorist", "information"] {
             assert_eq!(classify_line(l), None, "{l}");
         }
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::has_input_box;
+
+    fn rows(r: &[&str]) -> Vec<String> {
+        r.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn input_box_is_not_a_dialog() {
+        let rule = "─".repeat(60);
+        assert!(has_input_box(&rows(&["● Done.", &rule, "❯", &rule])));
+        assert!(has_input_box(&rows(&[&rule, "❯ half-written prompt", &rule])));
+        assert!(!has_input_box(&rows(&[&rule, " Bash command", "   rm -rf x", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"])));
+        assert!(!has_input_box(&rows(&["~/repo $ ls", "❯"])));
     }
 }

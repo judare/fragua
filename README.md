@@ -19,6 +19,7 @@
 
 - **Native, GPU-rendered, no Electron.** Rust + GPUI at 120 fps. It opens instantly and stays responsive with dozens of tabs.
 - **Built around Claude Code.** Claude terminals get a context ring, a model/effort switcher, session history (`/resume`) and a sessions board. Fragua acts as Claude's IDE (diffs, selection, open files), and you get an alert when Claude finishes.
+- **Talk to Claude.** The Voice button in the Claude bar records, transcribes on your Mac (whisper.cpp) and sends the text as a prompt.
 - **An MCP server built in.** Claude can see your dev servers, run commands over SSH, drive your Brave browser (open, screenshot, eval JS, pick an element) and read or draft WhatsApp messages. Nothing is sent without your review.
 - **Projects with many repos.** Open a folder and every Git repository inside is detected. Each project keeps its own terminals, files and servers, and opens in its own window.
 - **A real editor.** Tree-sitter highlighting, LSP hover, multi-cursor (⌥-click, ⌘D, ⌃⌘G), ⌘-click links and paths, project search.

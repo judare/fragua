@@ -80,7 +80,7 @@ fn refresh_authorization() {
 fn osascript(title: &str, subtitle: &str, message: &str) {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("display notification \"{}\" with title \"{}\" subtitle \"{}\" sound name \"Glass\"", esc(message), esc(title), esc(subtitle));
-    let _ = crate::sys::command("/usr/bin/osascript").args(["-e", &script]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    crate::sys::detach(crate::sys::command("/usr/bin/osascript").args(["-e", &script]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()));
 }
 
 #[link(name = "UserNotifications", kind = "framework")]

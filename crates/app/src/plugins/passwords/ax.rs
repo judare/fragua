@@ -67,7 +67,7 @@ pub fn open_settings() {
     if unsafe { AXIsProcessTrustedWithOptions(opts.as_CFTypeRef()) } {
         return;
     }
-    let _ = crate::sys::command("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
+    crate::sys::detach(crate::sys::command("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"));
 }
 
 /// An accessibility element (retained).

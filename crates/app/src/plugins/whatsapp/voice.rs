@@ -127,6 +127,18 @@ fn read_wav(bytes: &[u8]) -> Option<(Vec<i16>, usize, u32)> {
     None
 }
 
+/// Whether a recording is long and loud enough to hold speech.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn check_speech(pcm: &[i16], channels: usize, rate: u32) -> Result<(), String> {
+    if pcm.len() < rate as usize * channels / 2 {
+        return Err("The recording is too short.".into());
+    }
+    if pcm.iter().all(|s| s.unsigned_abs() < 200) {
+        return Err("Nothing was heard. Check the microphone and its permission (System Settings → Privacy → Microphone).".into());
+    }
+    Ok(())
+}
+
 /// Encode mono 48 kHz PCM to an Ogg/Opus voice note. Returns (ogg bytes, seconds, waveform).
 pub fn encode_voice(pcm: &[i16]) -> Result<(Vec<u8>, u32, Vec<u8>), String> {
     const FRAME: usize = 960; // 20 ms
@@ -270,6 +282,11 @@ impl Recorder {
     /// Start recording mono 48 kHz PCM into a temp WAV. macOS asks for the microphone
     /// permission the first time.
     pub fn start(dir: &Path) -> Result<Self, String> {
+        Self::start_at(dir, RATE)
+    }
+
+    /// Same, at another sample rate (16 kHz is what whisper takes as is).
+    pub fn start_at(dir: &Path, rate: u32) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(dir);
         let path = dir.join(format!("rec-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -278,7 +295,7 @@ impl Recorder {
             let lpcm: u32 = u32::from_be_bytes(*b"lpcm");
             let vals: [Id; 6] = [
                 msg_send![class!(NSNumber), numberWithUnsignedInt: lpcm],
-                msg_send![class!(NSNumber), numberWithDouble: RATE as f64],
+                msg_send![class!(NSNumber), numberWithDouble: rate as f64],
                 msg_send![class!(NSNumber), numberWithInt: 1i32],
                 msg_send![class!(NSNumber), numberWithInt: 16i32],
                 msg_send![class!(NSNumber), numberWithBool: NO],
@@ -334,6 +351,18 @@ impl Recorder {
         Ok((out, secs, wave))
     }
 
+    /// Stop and keep the plain WAV as `out`. Fails if it's too short or silent (whisper makes
+    /// words up from silence, and a denied microphone records zeros).
+    pub fn finish_wav(self, out: &Path) -> Result<(), String> {
+        unsafe {
+            let _: () = msg_send![self.obj, stop];
+        }
+        let bytes = std::fs::read(&self.path).map_err(|e| e.to_string())?;
+        let (pcm, ch, rate) = read_wav(&bytes).ok_or("Invalid recording.")?;
+        check_speech(&pcm, ch, rate)?;
+        std::fs::rename(&self.path, out).map_err(|e| e.to_string())
+    }
+
     pub fn cancel(self) {}
 }
 
@@ -351,6 +380,15 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_is_not_speech() {
+        assert!(check_speech(&[5000; 1000], 1, 16_000).is_err(), "too short");
+        assert!(check_speech(&[3; 32_000], 1, 16_000).is_err(), "silent");
+        let mut pcm = vec![0i16; 32_000];
+        pcm[9000] = -4000;
+        assert!(check_speech(&pcm, 1, 16_000).is_ok());
+    }
 
     #[test]
     fn opus_roundtrip() {
@@ -404,6 +442,12 @@ pub struct Recorder;
 impl Recorder {
     pub fn start(_dir: &Path) -> Result<Self, String> {
         Err("Grabar notas de voz aún no está disponible en Windows.".into())
+    }
+    pub fn start_at(dir: &Path, _rate: u32) -> Result<Self, String> {
+        Self::start(dir)
+    }
+    pub fn finish_wav(self, _out: &Path) -> Result<(), String> {
+        Err("Recording isn't available on Windows yet.".into())
     }
     pub fn elapsed(&self) -> std::time::Duration {
         std::time::Duration::ZERO

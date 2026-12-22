@@ -29,6 +29,17 @@ Use an isolated state dir for reproducible runs: `JUAN_TERMINAL_STATE_DIR=/tmp/j
 Threads at idle: main, NSEvent, CVDisplayLink, async-io, GPUI executor pool, one `PTY reader`
 per terminal (blocked in kqueue).
 
+## Repaints from terminals (2026-12-22, `fastrelease`, spinner at ~25 Hz)
+
+| Case | Before | After |
+|---|---|---|
+| Spinner in a hidden tab | 13.9 % CPU | 4 % |
+| Spinner in the visible tab | 11 % | 9 % |
+
+GPUI redraws a window when any entity read in its last frame notifies, and every window reads all
+the `TerminalView`s (badges, sessions board). Output therefore notifies `TerminalView::output`,
+which only the terminal's own `render` reads.
+
 ## To measure in next milestones
 CPU during heavy output (`yes | head -n 2000000`, `cat` large file), scrolling, RAM with many
 repositories, RAM with 10+ terminals, Git operations, syntax highlighting.
