@@ -75,6 +75,8 @@ pub struct MdLayout {
     pub track: Bounds<Pixels>,
     pub thumb: Option<Bounds<Pixels>>,
     pub max_y: Pixels,
+    /// Horizontal scroll of tables wider than the pane (only table rows move).
+    pub table_dx: Pixels,
 }
 
 fn cell_caret(cell: &Cell, col: usize, line: &str) -> Pixels {
@@ -92,7 +94,7 @@ impl MdLayout {
     /// Char column at a window position within `l` (`text` is the raw line).
     pub fn col_at(&self, l: &MdLine, pos: Point<Pixels>, text: &str) -> usize {
         if let Some(t) = &l.table {
-            let x = pos.x - self.origin.x;
+            let x = pos.x - self.origin.x + self.table_dx;
             let cell = t.cells.iter().find(|c| x < c.x + c.w).or(t.cells.last());
             return match cell {
                 Some(c) => {
@@ -118,7 +120,7 @@ impl MdLayout {
         if let Some(t) = &l.table {
             let cell = t.cells.iter().find(|c| col <= c.range.end).or(t.cells.last());
             let x = cell.map(|c| cell_caret(c, col, text)).unwrap_or(px(0.));
-            return point(x, l.y + l.text_top);
+            return point(x - self.table_dx, l.y + l.text_top);
         }
         let Some(w) = &l.wrapped else { return point(px(0.), l.y) };
         let byte = l.col_bytes[col.min(l.col_bytes.len() - 1)];
@@ -170,6 +172,10 @@ enum Paint {
 
 pub struct Prepaint {
     quads: Vec<(Bounds<Pixels>, Hsla)>,
+    /// Table rows: grid, selection and text, clipped to the content area (they scroll sideways).
+    table_quads: Vec<(Bounds<Pixels>, Hsla)>,
+    table_texts: Vec<Paint>,
+    table_mask: Bounds<Pixels>,
     images: Vec<(Bounds<Pixels>, std::sync::Arc<gpui::RenderImage>)>,
     texts: Vec<Paint>,
     /// Line numbers (painted unclipped by the content mask of the text column).
@@ -370,7 +376,7 @@ impl Element for MarkdownElement {
                                 col_w.push(px(60.));
                             }
                             if !separator {
-                                col_w[ci] = col_w[ci].max((shaped.width + px(CELL_PAD * 2.)).min(px(360.)));
+                                col_w[ci] = col_w[ci].max(shaped.width + px(CELL_PAD * 2.));
                             }
                             row.push((r, shaped));
                         }
@@ -462,12 +468,24 @@ impl Element for MarkdownElement {
                 }
             };
 
+            // Tables may run past the column up to the ruler; wider ones scroll sideways.
+            let table_view_w = (bounds.right() - RULER_WIDTH - left).max(px(0.));
+            let widest = lines.iter().filter_map(|l| l.table.as_ref()?.cells.last().map(|c| c.x + c.w)).fold(px(0.), Pixels::max);
             // Autoscroll to the caret.
             if view.take_autoscroll() {
-                let tmp = MdLayout { origin: point(px(0.), px(0.)), bounds_origin: bounds.origin, width, lines: std::rc::Rc::new(vec![]), track: bounds, thumb: None, max_y: px(0.) };
+                let tmp = MdLayout { origin: point(px(0.), px(0.)), bounds_origin: bounds.origin, width, lines: std::rc::Rc::new(vec![]), track: bounds, thumb: None, max_y: px(0.), table_dx: px(0.) };
                 if let Some(l) = lines.iter().find(|l| l.line == cur_line) {
-                    let cy = tmp.caret(l, cur_col, &view.doc.line(cur_line)).y;
+                    let c = tmp.caret(l, cur_col, &view.doc.line(cur_line));
+                    let cy = c.y;
                     let lh = l.line_height;
+                    if l.table.is_some() {
+                        let pad = px(CELL_PAD * 3.);
+                        if c.x < view.scroll_x() + pad {
+                            view.set_scroll_x(c.x - pad);
+                        } else if c.x + pad > view.scroll_x() + table_view_w {
+                            view.set_scroll_x(c.x + pad - table_view_w);
+                        }
+                    }
                     if cy < view.scroll_y() {
                         view.set_scroll_y(cy - lh);
                     } else if cy + lh > view.scroll_y() + bounds.size.height {
@@ -477,6 +495,9 @@ impl Element for MarkdownElement {
             }
             let max_scroll = (total_height - bounds.size.height * 0.5).max(px(0.));
             view.set_scroll_y(view.scroll_y().clamp(px(0.), max_scroll));
+            view.set_scroll_x(view.scroll_x().clamp(px(0.), (widest + px(1.) - table_view_w).max(px(0.))));
+            let dx = view.scroll_x();
+            let table_mask = Bounds::new(point(left, bounds.origin.y), size(table_view_w, bounds.size.height));
 
             let origin = point(left, bounds.origin.y - view.scroll_y());
             let track = Bounds::new(point(bounds.right() - RULER_WIDTH, bounds.origin.y), size(RULER_WIDTH, bounds.size.height));
@@ -486,7 +507,7 @@ impl Element for MarkdownElement {
                 let y = track.origin.y + (th - h) * (view.scroll_y() / max_scroll).clamp(0., 1.);
                 Bounds::new(point(track.origin.x + px(3.), y), size(px(8.), h))
             });
-            let layout = MdLayout { origin, bounds_origin: bounds.origin, width, lines, track, thumb, max_y: max_scroll };
+            let layout = MdLayout { origin, bounds_origin: bounds.origin, width, lines, track, thumb, max_y: max_scroll, table_dx: dx };
 
             let (green, blue, red) = (hsla(0x3fb950), hsla(0x58a6ff), hsla(theme::DELETED));
             let changes: Vec<git_engine::LineChange> = view.ins_changes().to_vec();
@@ -523,6 +544,8 @@ impl Element for MarkdownElement {
             }
 
             let mut quads = Vec::new();
+            let mut table_quads = Vec::new();
+            let mut table_texts = Vec::new();
             let mut images = Vec::new();
             let mut paints = Vec::new();
             let mut cursor = None;
@@ -567,17 +590,18 @@ impl Element for MarkdownElement {
                 match (&l.table, l.block) {
                     (Some(t), _) if !t.separator => {
                         let row_w = t.cells.last().map(|c| c.x + c.w).unwrap_or(px(0.));
+                        let tl = left - dx;
                         if t.header {
-                            quads.push((Bounds::new(point(left, ly), size(row_w, l.height)), hsla(0x1e2127)));
+                            table_quads.push((Bounds::new(point(tl, ly), size(row_w, l.height)), hsla(0x1e2127)));
                         }
                         if t.table_start == l.line {
-                            quads.push((Bounds::new(point(left, ly), size(row_w, px(1.))), grid));
+                            table_quads.push((Bounds::new(point(tl, ly), size(row_w, px(1.))), grid));
                         }
-                        quads.push((Bounds::new(point(left, ly + l.height - px(1.)), size(row_w, px(1.))), grid));
+                        table_quads.push((Bounds::new(point(tl, ly + l.height - px(1.)), size(row_w, px(1.))), grid));
                         for c in &t.cells {
-                            quads.push((Bounds::new(point(left + c.x, ly), size(px(1.), l.height)), grid));
+                            table_quads.push((Bounds::new(point(tl + c.x, ly), size(px(1.), l.height)), grid));
                         }
-                        quads.push((Bounds::new(point(left + row_w - px(1.), ly), size(px(1.), l.height)), grid));
+                        table_quads.push((Bounds::new(point(tl + row_w - px(1.), ly), size(px(1.), l.height)), grid));
                     }
                     (None, MdBlock::Code | MdBlock::Fence) => quads.push((Bounds::new(point(left - px(12.), ly), size(width + px(24.), l.height)), hsla(0x1b1d22))),
                     (None, MdBlock::Quote) => quads.push((Bounds::new(point(left - px(12.), ly + l.text_top), size(px(3.), l.height - l.text_top)), hsla(0x3b4252))),
@@ -591,19 +615,21 @@ impl Element for MarkdownElement {
                     let a = m.start.max(line_start) - line_start;
                     let b = m.end.min(line_end) - line_start;
                     for r in range_rects(&layout, l, text, a, b, false) {
-                        quads.push((Bounds::new(point(origin.x + r.origin.x, origin.y + r.origin.y), r.size), hsla(if *current { theme::FIND_MATCH_CURRENT } else { theme::FIND_MATCH })));
+                        (if l.table.is_some() { &mut table_quads } else { &mut quads }).push((Bounds::new(point(origin.x + r.origin.x, origin.y + r.origin.y), r.size), hsla(if *current { theme::FIND_MATCH_CURRENT } else { theme::FIND_MATCH })));
                     }
                 }
                 if !sel.is_empty() && sel.start <= line_end && sel.end >= line_start {
                     let a = sel.start.max(line_start) - line_start;
                     let b = sel.end.min(line_end) - line_start;
                     for r in range_rects(&layout, l, text, a, b, sel.end > line_end && l.table.is_none()) {
-                        quads.push((Bounds::new(point(origin.x + r.origin.x, origin.y + r.origin.y), r.size), hsla(theme::SELECTION)));
+                        (if l.table.is_some() { &mut table_quads } else { &mut quads }).push((Bounds::new(point(origin.x + r.origin.x, origin.y + r.origin.y), r.size), hsla(theme::SELECTION)));
                     }
                 }
                 if l.line == cur_line && l.height > px(0.) {
                     let c = layout.caret(l, cur_col, text);
-                    cursor = Some(Bounds::new(point(origin.x + c.x, origin.y + c.y), size(px(2.), l.line_height)));
+                    let caret = Bounds::new(point(origin.x + c.x, origin.y + c.y), size(px(2.), l.line_height));
+                    // A caret scrolled out of a wide table isn't drawn over the gutter or ruler.
+                    cursor = (l.table.is_none() || (caret.left() >= table_mask.left() && caret.right() <= table_mask.right())).then_some(caret);
                 }
                 for (img, b) in &l.images {
                     images.push((Bounds::new(point(left + b.origin.x, ly + b.origin.y), b.size), img.clone()));
@@ -613,7 +639,7 @@ impl Element for MarkdownElement {
                     (Some(t), _) => {
                         if !t.separator {
                             for c in &t.cells {
-                                paints.push(Paint::Shaped(point(left + c.x + px(CELL_PAD), ly + l.text_top), l.line_height, c.shaped.clone()));
+                                table_texts.push(Paint::Shaped(point(left - dx + c.x + px(CELL_PAD), ly + l.text_top), l.line_height, c.shaped.clone()));
                             }
                         }
                     }
@@ -628,7 +654,7 @@ impl Element for MarkdownElement {
                 Some((c.origin, c.size.height, w))
             });
             view.set_md_layout(layout);
-            Prepaint { quads, images, texts: paints, gutter, overlay, cursor: if focused { cursor } else { None }, marked }
+            Prepaint { quads, table_quads, table_texts, table_mask, images, texts: paints, gutter, overlay, cursor: if focused { cursor } else { None }, marked }
         })
     }
 
@@ -640,6 +666,16 @@ impl Element for MarkdownElement {
             for (b, c) in state.quads.drain(..) {
                 window.paint_quad(fill(b, c));
             }
+            window.with_content_mask(Some(gpui::ContentMask { bounds: state.table_mask }), |window| {
+                for (b, c) in state.table_quads.drain(..) {
+                    window.paint_quad(fill(b, c));
+                }
+                for p in &state.table_texts {
+                    if let Paint::Shaped(o, lh, s) = p {
+                        let _ = s.paint(*o, *lh, window, cx);
+                    }
+                }
+            });
             for (b, img) in state.images.drain(..) {
                 let _ = window.paint_image(b, gpui::Corners::all(px(4.)), img, 0, false);
             }

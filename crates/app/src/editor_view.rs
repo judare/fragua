@@ -656,6 +656,12 @@ impl EditorView {
     pub(crate) fn set_scroll_y(&mut self, y: Pixels) {
         self.scroll.y = y.max(px(0.));
     }
+    pub(crate) fn scroll_x(&self) -> Pixels {
+        self.scroll.x
+    }
+    pub(crate) fn set_scroll_x(&mut self, x: Pixels) {
+        self.scroll.x = x.max(px(0.));
+    }
     pub(crate) fn find_ranges(&self) -> Vec<(Range<usize>, bool)> {
         self.find
             .as_ref()
@@ -1982,11 +1988,13 @@ impl EditorView {
     fn scroll_wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.clear_lsp_hover(cx);
         if self.markdown_live {
-            let dy = match e.delta {
-                ScrollDelta::Pixels(p) => p.y,
-                ScrollDelta::Lines(p) => px(24.) * p.y,
+            let d = match e.delta {
+                ScrollDelta::Pixels(p) => p,
+                ScrollDelta::Lines(p) => point(px(24.) * p.x, px(24.) * p.y),
             };
-            self.scroll.y = (self.scroll.y - dy).max(px(0.));
+            // Sideways (trackpad or ⇧ + wheel) moves wide tables; prepaint clamps it.
+            self.scroll.y = (self.scroll.y - d.y).max(px(0.));
+            self.scroll.x = (self.scroll.x - d.x).max(px(0.));
             cx.notify();
             return;
         }
