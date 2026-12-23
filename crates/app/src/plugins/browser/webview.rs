@@ -1123,6 +1123,12 @@ impl WebView {
         if self.hidden.replace(hide) != hide {
             unsafe {
                 let _: () = msg_send![self.view, setHidden: if hide { YES } else { NO }];
+                if hide {
+                    // Hidden, WebKit still takes file drags over its frame: collapse it (the
+                    // next `place` restores it).
+                    let _: () = msg_send![self.view, setFrame: NSRect { x: 0., y: 0., w: 0., h: 0. }];
+                    self.last.set(None);
+                }
             }
             if hide {
                 restore_responder(self.host.get(), self.view);

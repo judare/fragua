@@ -177,6 +177,12 @@ impl Stage {
             let v: BOOL = if hide { YES } else { NO };
             unsafe {
                 let _: () = msg_send![self.view, setHidden: v];
+                if hide {
+                    // Hidden, WebKit still takes file drags over its frame: collapse it (the
+                    // next `place` restores it).
+                    let _: () = msg_send![self.view, setFrame: NSRect { x: 0., y: 0., w: 0., h: 0. }];
+                    self.last.set(None);
+                }
             }
             if hide {
                 self.eval("window.__studio&&window.__studio.pause()");

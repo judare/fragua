@@ -667,10 +667,13 @@ impl MacWindow {
                 target_screen,
             );
             assert!(!native_window.is_null());
+            // Fragua: the legacy filenames type alone no longer gets file drags on recent
+            // macOS; register the file-URL type too.
+            let drag_types = [NSFilenamesPboardType, ns_string("public.file-url")];
             let () = msg_send![
                 native_window,
                 registerForDraggedTypes:
-                    NSArray::arrayWithObject(nil, NSFilenamesPboardType)
+                    NSArray::arrayWithObjects(nil, &drag_types)
             ];
             let () = msg_send![
                 native_window,
@@ -2417,6 +2420,25 @@ extern "C" fn perform_drag_operation(this: &Object, _: Sel, dragging_info: id) -
 fn external_paths_from_event(dragging_info: *mut Object) -> Option<ExternalPaths> {
     let mut paths = SmallVec::new();
     let pasteboard: id = unsafe { msg_send![dragging_info, draggingPasteboard] };
+    // Fragua: file URLs first (what Finder and screenshots put on the pasteboard today).
+    unsafe {
+        let classes: id = NSArray::arrayWithObject(nil, objc::class!(NSURL) as *const _ as id);
+        let key = ns_string("NSPasteboardURLReadingFileURLsOnlyKey");
+        let yes: id = msg_send![objc::class!(NSNumber), numberWithBool: YES];
+        let opts: id = msg_send![objc::class!(NSDictionary), dictionaryWithObject: yes forKey: key];
+        let urls: id = msg_send![pasteboard, readObjectsForClasses: classes options: opts];
+        let n: usize = if urls.is_null() { 0 } else { msg_send![urls, count] };
+        for i in 0..n {
+            let url: id = msg_send![urls, objectAtIndex: i];
+            let path: id = msg_send![url, path];
+            if !path.is_null() {
+                paths.push(PathBuf::from(CStr::from_ptr(NSString::UTF8String(path)).to_string_lossy().into_owned()));
+            }
+        }
+    }
+    if !paths.is_empty() {
+        return Some(ExternalPaths(paths));
+    }
     let filenames = unsafe { NSPasteboard::propertyListForType(pasteboard, NSFilenamesPboardType) };
     if filenames == nil {
         return None;
