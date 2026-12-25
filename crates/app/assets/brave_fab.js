@@ -20,8 +20,8 @@
   var root = host.attachShadow({ mode: 'closed' });
 
   // Same palette as the launcher (⌘Space): #1a1a1d card, #262629 hairlines, Fragua red accents.
-  var style = document.createElement('style');
-  style.textContent = [
+  // A constructed sheet, not a <style>: pages whose CSP has no 'unsafe-inline' drop the latter.
+  var css = [
     '*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;-webkit-font-smoothing:antialiased}',
     '.fab{position:fixed;width:' + SIZE + 'px;height:' + FH + 'px;cursor:grab;user-select:none;touch-action:none;opacity:.95;',
     'filter:drop-shadow(0 6px 10px rgba(0,0,0,.45));transition:opacity .15s}',
@@ -78,7 +78,11 @@
     'background:linear-gradient(180deg,#ff5a5f,#d6232d);box-shadow:0 2px 8px rgba(214,35,45,.35)}',
     'button.go:hover{filter:brightness(1.1)}button.go:disabled{opacity:.5;cursor:default}'
   ].join('');
-  root.appendChild(style);
+  try {
+    var sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    root.adoptedStyleSheets = [sheet];
+  } catch (_) {} // checked once it's in the page
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -409,6 +413,14 @@
   };
   // On <html>, not <body>: pages that swap or rebuild the body would take the button with them.
   document.documentElement.appendChild(host);
+  // Styles didn't take: better no button than loose controls over the page. `__jtFabNo` keeps
+  // Fragua from trying again here.
+  if (getComputedStyle(fab).position !== 'fixed' || getComputedStyle(panel).position !== 'fixed') {
+    window.__jtFabDestroy();
+    window.__jtFabDestroy = window.__jtFabInspected = window.__jtFabShow = window.__jtFabHide = null;
+    window.__jtFabNo = cfg.ver;
+    return '';
+  }
   window.__jtFabHost = host;
   place();
   window.__jtFabVer = cfg.ver;

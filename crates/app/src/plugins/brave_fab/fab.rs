@@ -283,7 +283,7 @@ fn run(tx: futures::channel::mpsc::UnboundedSender<Job>) {
             })
         };
         let inject = FAB_JS.replace("__CFG__", &cfg_json.to_string());
-        let probe = format!("(function(){{return (window.__jtFabVer==='{ver}'&&window.__jtFabHost&&window.__jtFabHost.isConnected)?'ok':'#inject';}})()");
+        let probe = format!("(function(){{if(window.__jtFabNo==='{ver}')return 'no';return (window.__jtFabVer==='{ver}'&&window.__jtFabHost&&window.__jtFabHost.isConnected)?'ok':'#inject';}})()");
         // Make sure the launcher is in the tab.
         let ensure = |t: Tgt| {
             if t.js(&probe).is_ok_and(|out| out.trim() == "#inject") {
@@ -302,7 +302,7 @@ fn run(tx: futures::channel::mpsc::UnboundedSender<Job>) {
         if !cfg.exclude.is_empty() && t.url().is_ok_and(|u| excluded(&u, &cfg.exclude)) {
             continue;
         }
-        let drain = format!("(function(){{if(window.__jtFabVer!=='{ver}'||!window.__jtFabHost||!window.__jtFabHost.isConnected)return '#inject';var o=window.__jtOut||[];window.__jtOut=[];return o.length?JSON.stringify(o):'';}})()");
+        let drain = format!("(function(){{if(window.__jtFabNo==='{ver}')return '';if(window.__jtFabVer!=='{ver}'||!window.__jtFabHost||!window.__jtFabHost.isConnected)return '#inject';var o=window.__jtOut||[];window.__jtOut=[];return o.length?JSON.stringify(o):'';}})()");
         // Errors: no window, a page JavaScript can't run on (brave://, new tab), or Brave
         // blocking JavaScript from Apple Events. Nothing to do but try again later.
         let Ok(out) = t.js(&drain) else { continue };
