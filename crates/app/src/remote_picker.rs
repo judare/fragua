@@ -83,7 +83,7 @@ impl RemotePicker {
         let mut hosts: Vec<(SshServer, String)> = ssh_remote::ssh_config::hosts().into_iter().map(|h| (h.server(), h.detail())).collect();
         for s in saved {
             if !hosts.iter().any(|(h, _)| h.destination() == s.destination() && h.port_or_default() == s.port_or_default()) {
-                let detail = format!("{}:{}", s.destination(), s.port_or_default());
+                let detail = s.detail();
                 hosts.push((s, detail));
             }
         }

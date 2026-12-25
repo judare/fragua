@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod ssh_config;
 pub mod connection;
 pub mod askpass;
+pub mod ssm;
 mod os;
 
 use std::io::{Read, Write};
@@ -45,13 +46,17 @@ pub fn base_options(server: &SshServer, batch: bool) -> Vec<String> {
         "-o".into(),
         "ServerAliveInterval=30".into(),
         "-o".into(),
-        "ConnectTimeout=10".into(),
+        // Through SSM the tunnel itself takes several seconds to open.
+        if server.ssm.is_some() { "ConnectTimeout=45" } else { "ConnectTimeout=10" }.into(),
         // First connection to a new host trusts its key (TOFU); a *changed* key still fails.
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
     ]);
     if batch {
         v.extend(["-o".into(), "BatchMode=yes".into()]);
+    }
+    if let Some(target) = &server.ssm {
+        v.extend(ssm::options(server, target, batch));
     }
     if let Some(key) = &server.identity_file {
         v.extend(["-i".into(), key.display().to_string(), "-o".into(), "IdentitiesOnly=yes".into()]);
@@ -153,7 +158,16 @@ const MAX_OUTPUT: usize = 200_000;
 pub fn exec(server: &SshServer, cmd: &str, timeout: Duration) -> Result<ExecOutput> {
     let mut args = base_options(server, true);
     args.extend(["-p".into(), server.port_or_default().to_string(), "-T".into(), "--".into(), server.destination(), cmd.to_string()]);
-    run_with_timeout(os::command("ssh").args(&args), None, timeout)
+    let mut out = run_with_timeout(os::command("ssh").args(&args), None, with_tunnel(server, timeout))?;
+    if out.code == Some(CONNECTION_LOST) {
+        out.stderr = ssm::explain(server, &out.stderr);
+    }
+    Ok(out)
+}
+
+/// `timeout` plus what opening an SSM tunnel may take.
+fn with_tunnel(server: &SshServer, timeout: Duration) -> Duration {
+    if server.ssm.is_some() { timeout + ssm::EXTRA_TIME } else { timeout }
 }
 
 fn run_with_timeout(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<ExecOutput> {
@@ -199,17 +213,33 @@ fn run_with_timeout(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) 
     Ok(ExecOutput { stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&err).into_owned(), code, truncated })
 }
 
+/// sftp joins a shared connection but never leaves one behind: without it, every folder opened
+/// on an SSM server would pay for a new tunnel (~4 s).
+fn keep_tunnel(server: &SshServer) {
+    if server.ssm.is_none() || cfg!(windows) {
+        return;
+    }
+    let mut args = base_options(server, true);
+    args.extend(["-p".into(), server.port_or_default().to_string(), "-O".into(), "check".into(), "--".into(), server.destination()]);
+    let up = os::command("ssh").args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if !up {
+        // If it fails, sftp fails the same way and reports it.
+        let _ = exec(server, "true", Duration::from_secs(15));
+    }
+}
+
 /// Run an sftp batch script. Fails with sftp's message if any command fails.
 fn sftp_batch(server: &SshServer, script: &str, timeout: Duration) -> Result<String> {
+    keep_tunnel(server);
     let mut args = base_options(server, true);
     args.extend(["-P".into(), server.port_or_default().to_string(), "-b".into(), "-".into(), server.destination()]);
-    let out = run_with_timeout(os::command("sftp").args(&args), Some(script.as_bytes()), timeout)?;
+    let out = run_with_timeout(os::command("sftp").args(&args), Some(script.as_bytes()), with_tunnel(server, timeout))?;
     match out.code {
         Some(0) => Ok(out.stdout),
         None => bail!("sftp timed out"),
         Some(_) => {
             let msg = out.stderr.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("sftp failed").to_string();
-            bail!("{msg}")
+            bail!("{}", if out.code == Some(CONNECTION_LOST) { ssm::explain(server, &msg) } else { msg })
         }
     }
 }
@@ -418,7 +448,7 @@ mod tests {
     }
 
     fn server() -> SshServer {
-        SshServer { id: "s1".into(), name: "prod".into(), host: "10.0.0.5".into(), port: 2222, user: "deploy".into(), identity_file: Some("/k/id_ed25519".into()), start_dir: String::new() }
+        SshServer { id: "s1".into(), name: "prod".into(), host: "10.0.0.5".into(), port: 2222, user: "deploy".into(), identity_file: Some("/k/id_ed25519".into()), start_dir: String::new(), ssm: None }
     }
 
     #[test]

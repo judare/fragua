@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use gpui::{App, ClickEvent, Context, Entity, EventEmitter, Focusable, PathPromptOptions, PromptLevel, Render, SharedString, Subscription, Window, div, prelude::*, px};
 use ssh_remote::RemoteEntry;
-use workspace_state::SshServer;
+use workspace_state::{SshServer, SsmTarget};
 
 use crate::git_panel::{Tooltip, icon_action};
 use crate::text_input::{TextInput, TextInputEvent};
@@ -45,6 +45,14 @@ struct Form {
     user: Entity<TextInput>,
     key: Entity<TextInput>,
     start_dir: Entity<TextInput>,
+    /// Through AWS SSM instead of straight to a host.
+    ssm: bool,
+    instance: Entity<TextInput>,
+    region: Entity<TextInput>,
+    profile: Entity<TextInput>,
+    /// "Find instances": searching, then what it found.
+    finding: bool,
+    found: Option<Vec<ssh_remote::ssm::Instance>>,
     error: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -283,12 +291,16 @@ impl ServersPanel {
             })
         };
         let name = mk("Name (e.g. production)", s.name.clone(), cx);
-        let host = mk("Host or IP", s.host.clone(), cx);
+        let host = mk("Host or IP", if s.ssm.is_none() { s.host.clone() } else { String::new() }, cx);
         let port = mk("22", if s.port == 0 { String::new() } else { s.port.to_string() }, cx);
         let user = mk("User", s.user.clone(), cx);
         let key = mk("~/.ssh/id_ed25519 (optional)", s.identity_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), cx);
         let start_dir = mk("Start folder (optional, e.g. /var/www)", s.start_dir.clone(), cx);
-        let subs = [&name, &host, &port, &user, &key, &start_dir]
+        let ssm = s.ssm.clone().unwrap_or_default();
+        let instance = mk("i-0123456789abcdef0", if s.ssm.is_some() { s.host.clone() } else { String::new() }, cx);
+        let region = mk("Default", ssm.region, cx);
+        let profile = mk("Default", ssm.profile, cx);
+        let subs = [&name, &host, &port, &user, &key, &start_dir, &instance, &region, &profile]
             .into_iter()
             .map(|i| {
                 cx.subscribe_in(i, window, |this, _, e, _, cx| match e {
@@ -302,16 +314,24 @@ impl ServersPanel {
             })
             .collect();
         window.focus(&name.read(cx).focus_handle(cx));
-        self.form = Some(Form { editing: editing.map(|s| s.id), name, host, port, user, key, start_dir, error: None, _subs: subs });
+        self.form = Some(Form { editing: editing.map(|s| s.id), name, host, port, user, key, start_dir, ssm: s.ssm.is_some(), instance, region, profile, finding: false, found: None, error: None, _subs: subs });
         cx.notify();
     }
 
     fn save_form(&mut self, cx: &mut Context<Self>) {
         let Some(f) = &mut self.form else { return };
         let get = |e: &Entity<TextInput>, cx: &App| e.read(cx).content.trim().to_string();
-        let host = get(&f.host, cx);
-        if host.is_empty() {
-            f.error = Some("Host is required".into());
+        let host = get(if f.ssm { &f.instance } else { &f.host }, cx);
+        let ssm = f.ssm.then(|| SsmTarget { region: get(&f.region, cx), profile: get(&f.profile, cx) });
+        let problem = match &ssm {
+            None => host.is_empty().then_some("Host is required"),
+            Some(_) if !ssh_remote::ssm::valid_instance(&host) => Some("Instance ID must look like i-0123456789abcdef0"),
+            Some(_) if get(&f.user, cx).is_empty() => Some("User is required (e.g. ubuntu, ec2-user)"),
+            Some(t) if !ssh_remote::ssm::valid_name(&t.region) || !ssh_remote::ssm::valid_name(&t.profile) => Some("Invalid region or profile"),
+            Some(_) => None,
+        };
+        if let Some(p) = problem {
+            f.error = Some(p.into());
             cx.notify();
             return;
         }
@@ -345,7 +365,7 @@ impl ServersPanel {
             name = host.clone();
         }
         let id = f.editing.clone().unwrap_or_else(|| format!("srv-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-        let server = SshServer { id: id.clone(), name, host, port, user: get(&f.user, cx), identity_file, start_dir: get(&f.start_dir, cx) };
+        let server = SshServer { id: id.clone(), name, host, port, user: get(&f.user, cx), identity_file, start_dir: get(&f.start_dir, cx), ssm };
         match self.servers.iter_mut().find(|s| s.id == id) {
             Some(s) => *s = server,
             None => self.servers.push(server),
@@ -355,6 +375,88 @@ impl ServersPanel {
         self.form = None;
         cx.emit(ServersPanelEvent::Changed(self.servers.clone()));
         cx.notify();
+    }
+
+    fn set_form_ssm(&mut self, ssm: bool, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.form {
+            f.ssm = ssm;
+            f.error = None;
+            cx.notify();
+        }
+    }
+
+    /// List the instances SSM manages with the form's profile and region.
+    fn find_instances(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.form else { return };
+        if f.finding {
+            return;
+        }
+        f.finding = true;
+        f.found = None;
+        f.error = None;
+        let (region, profile) = (f.region.read(cx).content.trim().to_string(), f.profile.read(cx).content.trim().to_string());
+        let form = f.instance.entity_id();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { ssh_remote::ssm::list_instances(&region, &profile) }).await;
+            let _ = this.update(cx, |this, cx| {
+                // Closed (or another form opened) meanwhile.
+                let Some(f) = this.form.as_mut().filter(|f| f.instance.entity_id() == form) else { return };
+                f.finding = false;
+                match res {
+                    Ok(list) => f.found = Some(list),
+                    Err(e) => f.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_instance(&mut self, i: &ssh_remote::ssm::Instance, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.form else { return };
+        f.found = None;
+        f.error = None;
+        f.instance.update(cx, |t, cx| t.set_text(&i.id, cx));
+        for (input, value) in [(&f.name, i.name.as_str()), (&f.user, i.default_user())] {
+            if input.read(cx).content.trim().is_empty() {
+                input.update(cx, |t, cx| t.set_text(value, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_found(&self, f: &Form, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let list = f.found.as_ref()?;
+        let mut col = div().id("ssm-found").flex().flex_col().max_h(px(180.)).overflow_y_scroll().rounded(px(5.)).bg(theme::rgb(theme::EDITOR_BG)).border_1().border_color(theme::rgb(theme::BORDER));
+        if list.is_empty() {
+            col = col.child(div().px(px(8.)).py(px(6.)).text_size(px(11.)).text_color(theme::rgb(theme::TEXT_FAINT)).child("SSM manages no instances in this region."));
+        }
+        for (ix, i) in list.iter().enumerate() {
+            let pick = i.clone();
+            let title = if i.name.is_empty() { i.id.clone() } else { i.name.clone() };
+            col = col.child(
+                div()
+                    .id(("ssm-inst", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::rgb(theme::HOVER)))
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(theme::rgb(if i.online { theme::ADDED } else { theme::TEXT_FAINT })))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_size(px(12.)).child(title))
+                            .child(div().truncate().text_size(px(10.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_FAINT)).child(format!("{} · {}", i.id, i.platform))),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_instance(&pick, cx))),
+            );
+        }
+        Some(col.into_any_element())
     }
 
     fn pick_key(&mut self, cx: &mut Context<Self>) {
@@ -1089,7 +1191,45 @@ impl ServersPanel {
                 .border_color(theme::rgb(0x33363d))
                 .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(if f.editing.is_some() { "Edit server" } else { "New server" }))
                 .child(field("NAME", &f.name))
-                .child(field("HOST", &f.host))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(px(6.))
+                        .bg(theme::rgb(theme::EDITOR_BG))
+                        .children([("srv-kind-ssh", "SSH", false), ("srv-kind-ssm", "AWS SSM", true)].map(|(id, label, ssm)| {
+                            let on = f.ssm == ssm;
+                            div()
+                                .id(id)
+                                .flex_1()
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(theme::rgb(if on { theme::TEXT } else { theme::TEXT_MUTED }))
+                                .when(on, |d| d.bg(theme::rgb(theme::SELECTED)))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_form_ssm(ssm, cx)))
+                        })),
+                )
+                .when(!f.ssm, |d| d.child(field("HOST", &f.host)))
+                .when(f.ssm, |d| {
+                    d.child(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(field("AWS PROFILE", &f.profile))).child(div().flex_1().min_w_0().child(field("REGION", &f.region))))
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(6.))
+                                .child(div().flex_1().min_w_0().child(field("INSTANCE ID", &f.instance)))
+                                .child(icon_action("find-instances", "icons/search.svg", "Find instances").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.find_instances(cx)))),
+                        )
+                        .when(f.finding, |d| d.child(div().text_size(px(11.)).text_color(theme::rgb(theme::ACCENT)).child("Looking for instances…")))
+                        .children(self.render_found(f, cx))
+                })
                 .child(div().flex().gap(px(8.)).child(div().w(px(70.)).child(field("PORT", &f.port))).child(div().flex_1().child(field("USER", &f.user))))
                 .child(
                     div()
@@ -1101,7 +1241,11 @@ impl ServersPanel {
                 )
                 .child(field("START FOLDER", &f.start_dir))
                 .when_some(f.error.clone(), |d, e| d.child(div().text_size(px(11.)).text_color(theme::rgb(0xf0b3b8)).child(e)))
-                .child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child("Only the key's path is saved. Passwords are never stored: connect in a terminal to type one."))
+                .child(div().text_size(px(10.5)).text_color(theme::rgb(theme::TEXT_FAINT)).child(if f.ssm {
+                    "Uses your AWS CLI credentials; the instance needs no open port. Without a private key, Fragua authorizes its own for 60 s with EC2 Instance Connect."
+                } else {
+                    "Only the key's path is saved. Passwords are never stored: connect in a terminal to type one."
+                }))
                 .child(
                     div()
                         .flex()
@@ -1313,14 +1457,14 @@ impl ServersPanel {
     fn render_servers(&self, mut list: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let first = self.dev.is_empty();
         list = list.child(
-            crate::ports::section_header("srv-header", "SSH SERVERS", None, "", first)
+            crate::ports::section_header("srv-header", "SERVERS", None, "", first)
                 .child(icon_action("srv-add", "icons/plus.svg", "Add server").on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.open_form(None, w, cx)))),
         );
         if let Some(f) = self.render_form(cx) {
             list = list.child(f);
         }
         if self.servers.is_empty() && self.form.is_none() {
-            list = list.child(div().px(px(16.)).py(px(6.)).text_size(px(12.)).text_color(theme::rgb(theme::TEXT_FAINT)).child("No servers in this project. Add one with + (host, user, port and an SSH key). Claude can then run commands on it with the ssh_exec tool."));
+            list = list.child(div().px(px(16.)).py(px(6.)).text_size(px(12.)).text_color(theme::rgb(theme::TEXT_FAINT)).child("No servers in this project. Add one with + (by SSH or AWS SSM). Claude can then run commands on it with the ssh_exec tool."));
         }
         let servers = self.servers.clone();
         for s in servers {
@@ -1354,7 +1498,7 @@ impl ServersPanel {
                             .flex_1()
                             .min_w_0()
                             .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM).child(s.name.clone()))
-                            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(10.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_FAINT)).child(format!("{}{}", s.destination(), if s.port_or_default() != 22 { format!(":{}", s.port_or_default()) } else { String::new() }))),
+                            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(10.5)).font_family(theme::MONO_FONT).text_color(theme::rgb(theme::TEXT_FAINT)).child(s.detail())),
                     )
                     .child(
                         div()

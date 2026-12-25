@@ -120,6 +120,12 @@ pub(crate) fn servers_mcp_config(project: &workspace_state::Project) -> Option<s
 }
 
 fn main() {
+    // Started by `ssh` as the tunnel to an AWS SSM server. Before askpass: ssh hands its
+    // variables down to this process too.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == ssh_remote::ssm::PROXY_FLAG) {
+        std::process::exit(ssh_remote::ssm::proxy_main(&args[2..]));
+    }
     // Started by `ssh` as its SSH_ASKPASS helper (see ssh_remote::askpass): print the answer
     // the running Fragua gives and exit, before any GUI setup.
     if std::env::var_os(ssh_remote::askpass::TOKEN_ENV).is_some() {
@@ -134,7 +140,6 @@ fn main() {
         unsafe { std::env::set_var("HOME", profile) };
     }
     // git textconv for Office documents: print the file as text.
-    let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--textconv") {
         match args.get(2).map(|p| office::to_text(std::path::Path::new(p))) {
             Some(Ok(t)) => print!("{t}"),

@@ -20,7 +20,7 @@ pub struct ConfigHost {
 impl ConfigHost {
     /// A server that connects through the alias (ssh applies the config entry).
     pub fn server(&self) -> SshServer {
-        SshServer { id: format!("ssh-config:{}", self.alias), name: self.alias.clone(), host: self.alias.clone(), port: self.port, user: String::new(), identity_file: None, start_dir: String::new() }
+        SshServer { id: format!("ssh-config:{}", self.alias), name: self.alias.clone(), host: self.alias.clone(), port: self.port, user: String::new(), identity_file: None, start_dir: String::new(), ssm: None }
     }
 
     /// "user@hostname" for the picker's hint.
@@ -141,7 +141,7 @@ pub fn parse_destination(s: &str) -> Option<SshServer> {
         return None;
     }
     let dest = if user.is_empty() { host.to_string() } else { format!("{user}@{host}") };
-    Some(SshServer { id: format!("typed:{dest}:{port}"), name: dest, host: host.into(), port, user: user.into(), identity_file: None, start_dir: String::new() })
+    Some(SshServer { id: format!("typed:{dest}:{port}"), name: dest, host: host.into(), port, user: user.into(), identity_file: None, start_dir: String::new(), ssm: None })
 }
 
 #[cfg(test)]

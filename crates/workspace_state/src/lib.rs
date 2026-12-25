@@ -108,6 +108,17 @@ pub struct SshServer {
     pub identity_file: Option<PathBuf>,
     /// Directory the SFTP browser starts in (empty = remote home).
     pub start_dir: String,
+    /// Reached through AWS SSM Session Manager: `host` is then the instance id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssm: Option<SsmTarget>,
+}
+
+/// Where an SSM instance lives. Empty = the AWS CLI's default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SsmTarget {
+    pub region: String,
+    pub profile: String,
 }
 
 impl SshServer {
@@ -116,6 +127,11 @@ impl SshServer {
     }
     pub fn destination(&self) -> String {
         if self.user.is_empty() { self.host.clone() } else { format!("{}@{}", self.user, self.host) }
+    }
+    /// Destination for the UI: port when it isn't 22, and how it's reached.
+    pub fn detail(&self) -> String {
+        let port = if self.port_or_default() == 22 { String::new() } else { format!(":{}", self.port) };
+        format!("{}{port}{}", self.destination(), if self.ssm.is_some() { " · SSM" } else { "" })
     }
 }
 

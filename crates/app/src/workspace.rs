@@ -1396,7 +1396,7 @@ impl Workspace {
                         .map(|s| ServerEntry {
                             id: s.id.clone(),
                             name: s.name.clone(),
-                            target: if s.user.is_empty() { s.host.clone() } else { format!("{}@{}", s.user, s.host) },
+                            target: s.detail(),
                         })
                         .collect(),
                     dev: Vec::new(),
@@ -4586,7 +4586,7 @@ impl Workspace {
             })));
         }
         for (ix, server) in servers.into_iter().enumerate() {
-            let detail: SharedString = if server.user.is_empty() { server.host.clone().into() } else { format!("{}@{}", server.user, server.host).into() };
+            let detail: SharedString = server.detail().into();
             let label: SharedString = if server.name.is_empty() { detail.clone() } else { server.name.clone().into() };
             list = list.child(item(("nt-ssh", ix).into(), svg_icon("icons/server.svg", 0x56b6c2), label, Some(detail)).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                 this.new_tab_menu = None;

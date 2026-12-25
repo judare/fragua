@@ -80,7 +80,7 @@ pub fn handle_with(project_id: &str, msg: &Value, list: impl Fn() -> Vec<SshServ
             },
             {
                 "name": "ssh_exec",
-                "description": "Run a shell command on one of the project's SSH servers and return stdout, stderr and the exit code. Non-interactive: commands that prompt will fail or time out.",
+                "description": "Run a shell command on one of the project's servers (SSH or AWS SSM) and return stdout, stderr and the exit code. Non-interactive: commands that prompt will fail or time out.",
                 "inputSchema": {"type": "object", "properties": {
                     "server": {"type": "string", "description": "Server name (from list_servers)"},
                     "command": {"type": "string", "description": "Shell command to run on the server"},
@@ -117,7 +117,7 @@ fn call(project_id: &str, name: &str, args: &Value, list: &impl Fn() -> Vec<SshS
             if servers.is_empty() {
                 return (format!("No SSH servers configured for this project ({project_id}). Add one in Fragua's Servers tab."), false);
             }
-            let lines: Vec<String> = servers.iter().map(|s| format!("- {}: {} (port {})", s.name, s.destination(), s.port_or_default())).collect();
+            let lines: Vec<String> = servers.iter().map(|s| format!("- {}: {} (port {}{})", s.name, s.destination(), s.port_or_default(), if s.ssm.is_some() { ", through AWS SSM" } else { "" })).collect();
             (lines.join("\n"), false)
         }
         "ssh_exec" => {
@@ -184,7 +184,7 @@ mod tests {
 
     fn list() -> Vec<SshServer> {
         // Points at a closed local port: exec fails fast without network access.
-        vec![SshServer { id: "a".into(), name: "local-closed".into(), host: "127.0.0.1".into(), port: 1, user: "nobody".into(), identity_file: None, start_dir: String::new() }]
+        vec![SshServer { id: "a".into(), name: "local-closed".into(), host: "127.0.0.1".into(), port: 1, user: "nobody".into(), identity_file: None, start_dir: String::new(), ssm: None }]
     }
 
     #[test]

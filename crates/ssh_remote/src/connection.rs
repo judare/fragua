@@ -114,7 +114,10 @@ impl Connection {
         let mut cmd = Command::new("ssh");
         cmd.args(&args);
         auth.apply(&mut cmd);
-        Self::spawn(cmd)
+        Self::spawn(cmd).map_err(|e| match e {
+            ConnectError::Other(m) => ConnectError::Other(crate::ssm::explain(server, &m)),
+            e => e,
+        })
     }
 
     /// Start `cmd` (an `ssh … sh`, or a local `sh` in tests) and set up the remote shell.

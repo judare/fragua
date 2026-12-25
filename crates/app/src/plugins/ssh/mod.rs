@@ -17,7 +17,7 @@ pub fn manifest() -> Manifest {
         super::SSH,
         "Servidores SSH",
         "icons/server.svg",
-        "Servidores SSH por proyecto: terminales SSH, explorador de archivos remoto (SFTP) y las herramientas list_servers / ssh_exec para Claude.",
+        "Servidores por proyecto, por SSH o AWS SSM: terminales, explorador de archivos remoto (SFTP) y las herramientas list_servers / ssh_exec para Claude.",
         Vec::new(),
     )
 }
