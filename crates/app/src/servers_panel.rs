@@ -373,6 +373,9 @@ impl ServersPanel {
         // Connection details may have changed: reset the browser.
         self.browsers.remove(&id);
         self.form = None;
+        if self.open.contains(&id) {
+            self.load_root(id, cx);
+        }
         cx.emit(ServersPanelEvent::Changed(self.servers.clone()));
         cx.notify();
     }
